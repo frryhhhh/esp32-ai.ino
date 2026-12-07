@@ -13,6 +13,7 @@
 #include <Adafruit_ST7789.h>
 #include <TJpg_Decoder.h>
 #include <SPI.h>
+#define ST77XX_DARKGREY 0x4208
 
 #define PWDN_GPIO_NUM  -1
 #define RESET_GPIO_NUM -1
