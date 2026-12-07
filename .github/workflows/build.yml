@@ -24,7 +24,7 @@ jobs:
         run: |
           mkdir -p sketch build
           cp *.ino sketch/sketch.ino
-          arduino-cli compile --fqbn esp32:esp32:esp32s3:PSRAM=opi,FlashSize=16M,PartitionScheme=huge_app,CDCOnBoot=cdc --output-dir build sketch
+          arduino-cli compile --fqbn esp32:esp32:esp32s3:PSRAM=opi,FlashMode=qio,FlashSize=16M,PartitionScheme=huge_app,CDCOnBoot=cdc --output-dir build sketch
 
       - name: Upload firmware artifact
         uses: actions/upload-artifact@v4
