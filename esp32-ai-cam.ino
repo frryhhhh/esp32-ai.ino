@@ -22,6 +22,7 @@
 #define BTN_UP   1
 #define BTN_MID  2
 #define BTN_DOWN 42
+#define BTN_GND  41 // Виртуальный GND (общий минус для всех 3 кнопок)
 
 // === ПИНЫ КАМЕРЫ (ESP32-S3 WROOM N16R8 CAM) ===
 #define PWDN_GPIO_NUM  -1
@@ -198,6 +199,9 @@ String askAI(camera_fb_t* fb) {
 }
 
 void setup() {
+  pinMode(BTN_GND, OUTPUT);
+  digitalWrite(BTN_GND, LOW);
+
   pinMode(BTN_UP, INPUT_PULLUP);
   pinMode(BTN_MID, INPUT_PULLUP);
   pinMode(BTN_DOWN, INPUT_PULLUP);
@@ -251,7 +255,6 @@ void loop() {
       TJpgDec.drawJpg(0, 0, fb->buf, fb->len);
       esp_camera_fb_return(fb);
     }
-    // Подсказка поверх видоискателя
     tft.fillRect(0, 218, 320, 22, ST77XX_BLACK);
     tft.setCursor(10, 221);
     tft.setTextColor(ST77XX_GREEN);
