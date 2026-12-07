@@ -15,9 +15,11 @@ jobs:
         uses: arduino/setup-arduino-cli@v2
 
       - name: Install ESP32 Core & Libraries
+        env:
+          ESP_URL: "https://githubusercontent.com"
         run: |
           arduino-cli config init
-          arduino-cli config add board_manager.additional_urls https://github.io
+          arduino-cli config add board_manager.additional_urls "$ESP_URL"
           arduino-cli core update-index
           arduino-cli core install esp32:esp32
           arduino-cli lib install "Adafruit GFX Library" "Adafruit ST7735 and ST7789 Library" "ArduinoJson" "TJpg_Decoder"
@@ -25,7 +27,7 @@ jobs:
       - name: Compile sketch
         run: |
           mkdir -p build
-          arduino-cli compile --fqbn esp32:esp32:esp32s3:PSRAM=opi,FlashSize=16M,PartitionScheme=huge_app,CDCOnBoot=cdc --output-dir build esp32-ai-cam.ino
+          arduino-cli compile --fqbn esp32:esp32:esp32s3:PSRAM=opi,FlashSize=16M,PartitionScheme=huge_app,CDCOnBoot=cdc --output-dir build esp32-ai.ino
 
       - name: Upload firmware artifact
         uses: actions/upload-artifact@v4
