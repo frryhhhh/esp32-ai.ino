@@ -22,7 +22,7 @@
 #define BTN_UP   1
 #define BTN_MID  2
 #define BTN_DOWN 42
-#define BTN_GND  41 // Виртуальный GND (общий минус для всех 3 кнопок)
+#define BTN_GND  41 // Виртуальный GND для кнопок
 
 // === ПИНЫ КАМЕРЫ (ESP32-S3 WROOM N16R8 CAM) ===
 #define PWDN_GPIO_NUM  -1
@@ -53,7 +53,6 @@ int scrollPos = 0;
 bool previewMode = true;
 bool configMode = false;
 
-// Перекодировка UTF-8 в CP1251 для поддержки кириллицы в Adafruit_GFX
 String utf8rus(String source) {
   int i, k;
   String target;
@@ -90,6 +89,7 @@ bool tft_output(int16_t x, int16_t y, uint16_t w, uint16_t h, uint16_t* bitmap) 
 }
 
 void showStatus(String msg, uint16_t color = ST77XX_WHITE) {
+  Serial.println("[STATUS] " + msg);
   tft.fillScreen(ST77XX_BLACK);
   tft.setCursor(6, 10);
   tft.setTextColor(color);
@@ -102,8 +102,6 @@ void drawAnswer() {
   tft.fillScreen(ST77XX_BLACK);
   tft.cp437(true);
   tft.setTextSize(2);
-  
-  // Верхняя плашка с подсказкой
   tft.fillRect(0, 0, 320, 22, ST77XX_BLUE);
   tft.setCursor(4, 3);
   tft.setTextColor(ST77XX_WHITE);
@@ -141,10 +139,12 @@ void handleSave() {
 
 void startPortal() {
   configMode = true;
+  WiFi.mode(WIFI_AP);
   WiFi.softAP("ESP32-AI-Setup", "12345678");
   server.on("/", handleRoot);
   server.on("/save", HTTP_POST, handleSave);
   server.begin();
+  Serial.println("AP Started: ESP32-AI-Setup / Pass: 12345678 / IP: 192.168.4.1");
   showStatus("Режим настройки!\n\nWi-Fi: ESP32-AI-Setup\nПароль: 12345678\nСайт: 192.168.4.1", ST77XX_YELLOW);
 }
 
@@ -199,6 +199,10 @@ String askAI(camera_fb_t* fb) {
 }
 
 void setup() {
+  Serial.begin(115200);
+  delay(1500);
+  Serial.println("\n=== ESP32-S3 AI CAM STARTING ===");
+
   pinMode(BTN_GND, OUTPUT);
   digitalWrite(BTN_GND, LOW);
 
@@ -221,7 +225,6 @@ void setup() {
   cfg_key  = prefs.getString("key", "");
   cfg_model = prefs.getString("model", "gpt-4o-mini");
 
-  // Если зажата верхняя кнопка при включении или не задан Wi-Fi — открываем настройку
   if (digitalRead(BTN_UP) == LOW || cfg_ssid == "") {
     startPortal();
     return;
