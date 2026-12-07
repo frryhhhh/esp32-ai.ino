@@ -18,13 +18,12 @@ jobs:
         run: |
           arduino-cli core update-index
           arduino-cli core install esp32:esp32
-          arduino-cli lib install "Adafruit GFX Library" "Adafruit ST7735 and ST7789 Library" "ArduinoJson" "TJpg_Decoder"
 
       - name: Compile sketch
         run: |
           mkdir -p sketch build
           cp *.ino sketch/sketch.ino
-          arduino-cli compile --fqbn esp32:esp32:esp32s3:PSRAM=opi,FlashMode=dio,FlashSize=16M,PartitionScheme=huge_app,CDCOnBoot=default --output-dir build sketch
+          arduino-cli compile --fqbn esp32:esp32:esp32s3:FlashMode=qio,FlashSize=16M,CDCOnBoot=cdc --output-dir build sketch
 
       - name: Upload firmware artifact
         uses: actions/upload-artifact@v4
