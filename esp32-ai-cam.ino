@@ -744,8 +744,6 @@ void setup() {
     delay(1000);
   }
 
-  }
-
   prefs.begin("ai_config", false);
   wifiSSID = prefs.getString("ssid", "");
   wifiPass = prefs.getString("pass", "");
