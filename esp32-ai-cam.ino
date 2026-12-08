@@ -739,11 +739,11 @@ void setup() {
 
   sdMounted = initSD();
 
-  if (!initCamera()) {
+    if (!initCamera()) {
     drawTextCp1251(10, 30, "Ошибка камеры!", ST77XX_RED, 1);
-    while (1) {
-      delay(100);
-    }
+    delay(1000);
+  }
+
   }
 
   prefs.begin("ai_config", false);
