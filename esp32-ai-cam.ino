@@ -1,4 +1,5 @@
 #include <Arduino.h>
+#define ST77XX_DARKGREY 0x4208
 #include <WiFi.h>
 #include <WebServer.h>
 #include <DNSServer.h>
@@ -838,6 +839,23 @@ String sendToAPI(camera_fb_t *fb) {
   String prompt = "Реши задачу с фото кратко и по шагам.";
 
   String payload;
+  // ----------------------------------------------------------------
+// ВАЖНО: добавьте в самое начало файла (до всех #include) строку:
+// #define ST77XX_DARKGREY 0x4208
+//
+// ВАЖНО: в обработчике "/save" внутри функции startAPMode()
+// сохранение пароля и ключа должно быть условным, например:
+//
+//   String newPass = server.arg("pass");
+//   String newKey  = server.arg("key");
+//
+//   if (newPass.length() > 0) wifiPass = newPass;
+//   if (newKey.length() > 0) apiKey = newKey;
+//
+//   prefs.putString("pass", wifiPass);
+//   prefs.putString("key", apiKey);
+// ----------------------------------------------------------------
+
   payload.reserve(256 + base64Image.length());
 
   payload += "{\"model\":\"";
@@ -1275,8 +1293,8 @@ void showTempMessage(const String& msg, uint16_t color) {
 
 // ============================================================
 // СЪЁМКА ФОТО И ОТПРАВКА В API
-// Без PSRAM высокое разрешение ограничиваем,
-// чтобы не вылетать по памяти.
+// По требованию: фото делается в режиме FRAMESIZE_VGA (640x480),
+// затем камера возвращается в режим видоискателя FRAMESIZE_QQVGA.
 // ============================================================
 void takePhotoAndSend() {
   if (!cameraOK) {
@@ -1290,7 +1308,7 @@ void takePhotoAndSend() {
 
   sensor_t *s = esp_camera_sensor_get();
 
-  framesize_t photoSize = psramFound() ? FRAMESIZE_SVGA : FRAMESIZE_VGA;
+  framesize_t photoSize = FRAMESIZE_VGA;
 
   if (s) {
     s->set_framesize(s, photoSize);
@@ -1504,24 +1522,39 @@ void setup() {
     return;
   }
 
-  // Попытка подключиться к сохранённой сети
+  // Попытка подключиться к сохранённой сети.
+  // Две попытки по 20 секунд, чтобы телефон успевал раздать интернет.
   tft.fillScreen(ST77XX_BLACK);
   tft.cp437(true);
   drawTextCp1251(10, 10, "Подключение к Wi-Fi...", ST77XX_YELLOW, 1);
 
-  if (connectWiFi(12)) {
+  bool wifiOk = false;
+
+  for (int attempt = 1; attempt <= 2; attempt++) {
+    drawTextCp1251(10, 30, "Попытка " + String(attempt) + "/2", ST77XX_YELLOW, 1);
+
+    if (connectWiFi(20)) {
+      wifiOk = true;
+      break;
+    }
+
+    drawTextCp1251(10, 50, "Ошибка, повтор через 1 сек...", ST77XX_RED, 1);
+    delay(1000);
+  }
+
+  if (wifiOk) {
     wifiConnected = true;
 
-    drawTextCp1251(10, 30, "Wi-Fi подключен", ST77XX_GREEN, 1);
-    drawTextCp1251(10, 50, "IP: " + WiFi.localIP().toString(), ST77XX_WHITE, 1);
+    drawTextCp1251(10, 70, "Wi-Fi подключен", ST77XX_GREEN, 1);
+    drawTextCp1251(10, 90, "IP: " + WiFi.localIP().toString(), ST77XX_WHITE, 1);
 
     Serial.print("IP: ");
     Serial.println(WiFi.localIP());
 
     delay(700);
   } else {
-    drawTextCp1251(10, 30, "Ошибка Wi-Fi", ST77XX_RED, 1);
-    drawTextCp1251(10, 50, "Переход в режим настройки...", ST77XX_YELLOW, 1);
+    drawTextCp1251(10, 70, "Wi-Fi не найден", ST77XX_RED, 1);
+    drawTextCp1251(10, 90, "Переход в режим настройки...", ST77XX_YELLOW, 1);
 
     delay(1500);
 
