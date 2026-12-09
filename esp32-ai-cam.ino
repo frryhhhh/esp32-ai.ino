@@ -16,6 +16,7 @@
 #include <WiFiClientSecure.h>
 #include <base64.h>
 #include <SPI.h>
+#include "esp_private/brownout.h"
 #define ST77XX_LIGHTGREY 0xC618
 #include <FS.h>
 #include <SD_MMC.h>
@@ -1447,7 +1448,7 @@ void setup() {
   delay(200);
 
   // Отключение brownout-детектора
-  WRITE_PERI_REG(RTC_CNTL_BROWN_OUT_REG, 0);
+  esp_brownout_disable();
 
   // Пины кнопок
   pinMode(BTN_GND, OUTPUT);
