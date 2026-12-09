@@ -18,7 +18,7 @@ jobs:
         run: |
           arduino-cli core update-index
           arduino-cli core install esp32:esp32
-          arduino-cli lib install "Adafruit GFX Library" "Adafruit ST7735 and ST7789 Library" "TJpg_Decoder"
+          arduino-cli lib install "Adafruit GFX Library" "Adafruit ST7735 and ST7789 Library" "TJpg_Decoder" "U8g2_for_Adafruit_GFX"
 
       - name: Compile sketch
         run: |
