@@ -288,8 +288,9 @@ String getTimeString() {
 bool connectWiFi() {
   if (wifiSSID.length() == 0) return false;
   WiFi.mode(WIFI_STA);
+  WiFi.setTxPower(WIFI_POWER_8_5dBm); // Минимальный стартовый ток, чтобы не было просадки
   WiFi.setSleep(false);
-  WiFi.setTxPower(ecoMode ? WIFI_POWER_11dBm : WIFI_POWER_17dBm);
+
   WiFi.disconnect();
   delay(100);
   for (int attempt = 0; attempt < 2; attempt++) {
