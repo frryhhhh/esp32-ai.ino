@@ -16,6 +16,7 @@
 #include <WiFiClientSecure.h>
 #include <base64.h>
 #include <SPI.h>
+#define ST77XX_LIGHTGREY 0xC618
 #include <FS.h>
 #include <SD_MMC.h>
 #include <Adafruit_GFX.h>
