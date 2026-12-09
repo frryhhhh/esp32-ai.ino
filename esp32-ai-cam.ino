@@ -1493,6 +1493,7 @@ void setup() {
   prefs.end();
 
   // Wi-Fi
+  delay(1000);
   wifiConnected = connectWiFi();
   Serial.print("Wi-Fi: "); Serial.println(wifiConnected ? "OK" : "FAIL");
 
