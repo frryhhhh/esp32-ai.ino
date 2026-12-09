@@ -351,7 +351,7 @@ bool initSD() {
     Serial.printf("SD begin freq %u kHz... ", sdFreqs[i]);
 
     // true = 1-bit mode
-    if (SD_MMC.begin("/sdcard", true, false, nullptr, sdFreqs[i])) {
+        if (SD_MMC.begin("/sdcard", true, false, sdFreqs[i])) {
       uint8_t cardType = SD_MMC.cardType();
 
       if (cardType != CARD_NONE) {
