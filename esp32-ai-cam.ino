@@ -1219,7 +1219,7 @@ void switchState(AppState newState) {
       }
       tft.fillScreen(COLOR_BG_BLACK);
       break;
-    case STATE_CHAT:
+        case STATE_CHAT: {
       if (currentChatAnswer.length() == 0) {
         currentChatAnswer = loadAnswerFromSD(archiveIndex > 0 ? archiveIndex : 1);
       }
@@ -1228,6 +1228,8 @@ void switchState(AppState newState) {
       if (currentPage >= totalPages) currentPage = totalPages - 1;
       drawChatScreen();
       break;
+    }
+
     case STATE_SETTINGS:
       drawSettingsScreen();
       break;
