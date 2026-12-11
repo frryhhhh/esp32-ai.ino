@@ -1,1547 +1,931 @@
 /*
-  ============================================================
-  ПОЛНАЯ МИНИ-ОС ДЛЯ ESP32-S3-CAM В СТИЛЕ HYPEROS / iOS
-  Плата: ESP32-S3-WROOM-1 N16R8 CAM
-  Дисплей: ST7789 320x240 (альбомная ориентация)
-  Камера: OV2640
-  ============================================================
-*/
+ * Professional ESP32-S3 CAM Premium Dark UI Sketch
+ * Hardware: ESP32-S3-WROOM-1 N16R8, ST7789 320x240, OV2640, SD MMC, 3 Buttons
+ * Style: iOS / HyperOS Dark Mode (#000000 deep black, #1C1C1E cards)
+ */
 
 #include <Arduino.h>
 #include <WiFi.h>
-#include <WebServer.h>
-#include <DNSServer.h>
-#include <Preferences.h>
 #include <HTTPClient.h>
 #include <WiFiClientSecure.h>
-#include <base64.h>
-#include <SPI.h>
-#include "esp_private/brownout.h"
-#define ST77XX_LIGHTGREY 0xC618
-#include <FS.h>
+#include <ArduinoJson.h>
+#include <Preferences.h>
 #include <SD_MMC.h>
+#include <esp_camera.h>
+#include <esp_private/brownout.h>
+#include <SPI.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_ST7789.h>
 #include <TJpg_Decoder.h>
 #include <U8g2_for_Adafruit_GFX.h>
-#include "esp_camera.h"
-#include "esp_err.h"
-#include "soc/soc.h"
-#include "soc/rtc_cntl_reg.h"
+#include <WebServer.h>
 #include <time.h>
-#include <lwip/apps/sntp.h>
+#include <mbedtls/base64.h>
+#include <math.h>
+#include <vector>
 
-// ============================================================
-// ПИНЫ КАМЕРЫ
-// ============================================================
-#define PWDN_GPIO_NUM  -1
-#define RESET_GPIO_NUM -1
-#define XCLK_GPIO_NUM  15
-#define SIOD_GPIO_NUM  4
-#define SIOC_GPIO_NUM  5
-#define Y2_GPIO_NUM    11
-#define Y3_GPIO_NUM    9
-#define Y4_GPIO_NUM    8
-#define Y5_GPIO_NUM    10
-#define Y6_GPIO_NUM    12
-#define Y7_GPIO_NUM    18
-#define Y8_GPIO_NUM    17
-#define Y9_GPIO_NUM    16
-#define VSYNC_GPIO_NUM 6
-#define HREF_GPIO_NUM  7
-#define PCLK_GPIO_NUM  13
+// --- Pin Definitions ---
+#define PWDN_GPIO_NUM    -1
+#define RESET_GPIO_NUM   -1
+#define XCLK_GPIO_NUM    15
+#define SIOD_GPIO_NUM    4
+#define SIOC_GPIO_NUM    5
+#define Y9_GPIO_NUM      16
+#define Y8_GPIO_NUM      17
+#define Y7_GPIO_NUM      18
+#define Y6_GPIO_NUM      12
+#define Y5_GPIO_NUM      10
+#define Y4_GPIO_NUM      8
+#define Y3_GPIO_NUM      9
+#define Y2_GPIO_NUM      11
+#define VSYNC_GPIO_NUM   6
+#define HREF_GPIO_NUM    7
+#define PCLK_GPIO_NUM    13
 
-// ============================================================
-// ПИНЫ SD-КАРТЫ (SD_MMC, 1-bit)
-// ============================================================
-#define SD_CLK 39
-#define SD_CMD 38
-#define SD_D0  40
+#define SD_CLK  39
+#define SD_CMD  38
+#define SD_D0   40
 
-// ============================================================
-// ПИНЫ TFT-ДИСПЛЕЯ (HSPI)
-// ============================================================
-#define TFT_CS   21
-#define TFT_DC   47
-#define TFT_RST  43
-#define TFT_MOSI 45
-#define TFT_SCLK 46
-
-// ============================================================
-// ПИНЫ КНОПОК
-// ============================================================
 #define BTN_GND  41
 #define BTN_UP   1
 #define BTN_MID  2
 #define BTN_DOWN 42
 
-// ============================================================
-// БАТАРЕЯ И NEOPIXEL
-// ============================================================
-#define BAT_ADC_PIN 14
-#define NEOPIXEL_PIN 48
+#define BAT_PIN  14
+#define RGB_PIN  48
 
-// ============================================================
-// КОНСТАНТЫ ЭКРАНА
-// ============================================================
-const int SCREEN_WIDTH = 320;
-const int SCREEN_HEIGHT = 240;
-const int STATUS_BAR_H = 22;
+// --- UI Colors ---
+#define COLOR_BLACK       0x0000
+#define COLOR_CARD_BG     0x1C1E 
+#define COLOR_FALLBACK_BG 0x18E3
+#define COLOR_WHITE       0xFFFF
+#define COLOR_GRAY        0x8410
+#define COLOR_GREEN       0x07E0
+#define COLOR_RED         0xF800
+#define COLOR_BLUE        0x001F
+#define COLOR_YELLOW      0xFFE0
+#define COLOR_MAGENTA     0xF81F
+#define COLOR_CYAN        0x07FF
 
-const int VF_W = 320;
-const int VF_H = 240;
-
-const int ICON_SIZE = 76;
-const int ICON_GAP = 10;
-const int ICONS_COUNT = 3;
-
-// ============================================================
-// ВСПОМОГАТЕЛЬНАЯ ФУНКЦИЯ ДЛЯ ЦВЕТОВ (объявлена ВЫШЕ констант)
-// ============================================================
-constexpr uint16_t tft_color565_static(uint8_t r, uint8_t g, uint8_t b) {
-  return ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3);
-}
-
-// ============================================================
-// ЦВЕТА ТЁМНОЙ ТЕМЫ
-// ============================================================
-const uint16_t COLOR_BG_BLACK = 0x0000;
-const uint16_t COLOR_CARD_DARK = tft_color565_static(28, 28, 30);
-const uint16_t COLOR_ACCENT_BLUE = tft_color565_static(59, 130, 246);
-const uint16_t COLOR_ACCENT_GREEN = tft_color565_static(34, 197, 94);
-const uint16_t COLOR_ACCENT_YELLOW = tft_color565_static(234, 179, 8);
-const uint16_t COLOR_ACCENT_ORANGE = tft_color565_static(249, 115, 22);
-const uint16_t COLOR_ACCENT_RED = tft_color565_static(239, 68, 68);
-const uint16_t COLOR_ACCENT_PURPLE = tft_color565_static(168, 85, 247);
-const uint16_t COLOR_ACCENT_CYAN = tft_color565_static(34, 211, 238);
-
-// ============================================================
-// СОСТОЯНИЯ СИСТЕМЫ
-// ============================================================
-enum AppState {
-  STATE_LOCKSCREEN,
-  STATE_HOMESCREEN,
-  STATE_CAMERA,
-  STATE_CHAT,
-  STATE_SETTINGS,
-  STATE_SETTINGS_WIFI,
-  STATE_SETTINGS_RGB,
-  STATE_SETTINGS_LOCKSTYLE,
-  STATE_SETTINGS_ABOUT,
-  STATE_AP_MODE
-};
-
-// ============================================================
-// ОБЪЕКТЫ
-// ============================================================
+// --- Global Objects ---
 SPIClass hspi(HSPI);
-Adafruit_ST7789 tft = Adafruit_ST7789(&hspi, TFT_CS, TFT_DC, TFT_RST);
-U8G2_FOR_ADAFRUIT_GFX u8g2_display;
+Adafruit_ST7789 tft = Adafruit_ST7789(&hspi, 21, 47, 43);
+U8G2_FOR_ADAFRUIT_GFX u8g2;
 Preferences prefs;
 WebServer server(80);
-DNSServer dnsServer;
 
-// ============================================================
-// ГЛОБАЛЬНЫЕ ПЕРЕМЕННЫЕ
-// ============================================================
-AppState currentState = STATE_LOCKSCREEN;
-int homeSelection = 0;
-int settingsSelection = 0;
+enum State {
+    STATE_LOCK,
+    STATE_MAIN,
+    STATE_CAMERA,
+    STATE_AI_CHAT,
+    STATE_SETTINGS,
+    STATE_DIAG,
+    STATE_AP_SETUP,
+    STATE_LOCK_SELECTOR,
+    STATE_RGB_MENU
+};
 
-bool sdMounted = false;
-bool wifiConnected = false;
-bool cameraOn = false;
-bool apModeActive = false;
+State currentState = STATE_LOCK;
+int menuIndex = 0;
+int settingsIndex = 0;
+int rgbIndex = 0;
+int activeRgbIndex = 0;
+int lockFileIndex = 0;
 bool ecoMode = false;
+bool wifiConnected = false;
 
-String wifiSSID = "";
-String wifiPass = "";
-String apiUrl = "";
+String ssid = "";
+String pass = "";
+String apiUrl = "https://openrouter.ai/api/v1/chat/completions";
 String apiKey = "";
-String apiModel = "gpt-4o-mini";
-String lockScreenPath = "";
-String currentChatAnswer = "";
+String model = "google/gemma-4-31b-it:free";
 
-int currentPage = 0;
-int totalPages = 1;
-int archiveIndex = 0;
-int maxArchiveIndex = 0;
+char lockScreenFile[64] = "";
+bool lockScreenIsMjpeg = false;
 
-unsigned long lastNtpSync = 0;
-unsigned long lastLockAnimation = 0;
-File lockAnimFile;
-bool lockAnimActive = false;
+bool btnUpState = false;
+bool btnMidState = false;
+bool btnDownState = false;
+unsigned long btnUpPressTime = 0;
+unsigned long btnMidPressTime = 0;
+unsigned long btnDownPressTime = 0;
+bool btnUpHoldHandled = false;
 
-// Файловый менеджер для выбора заставки
-int fileMgrSelection = 0;
-String fileMgrList[64];
-int fileMgrCount = 0;
+uint32_t diagStartTime = 0;
+unsigned long lastDiagUpdate = 0;
+bool lastBtnUpStateDiag = false;
+bool lastBtnMidStateDiag = false;
+bool lastBtnDownStateDiag = false;
 
-// RGB подсветка
-int rgbMode = 0; // 0=выкл, 1=белый, 2=красный, 3=зелёный, 4=синий, 5=жёлтый, 6=фиолетовый, 7=бирюза, 8=радуга, 9=строб, 10=дыхание
-unsigned long lastRgbUpdate = 0;
+int photoCounter = 0;
+bool sdCardAvailable = false;
+String aiResponse = "";
+int chatScrollOffset = 0;
 
-// ============================================================
-// ПЕРЕКЛЮЧЕНИЕ ЭКРАНА
-// ============================================================
-void switchState(AppState newState);
+std::vector<String> lockFiles;
+void sendPhotoToAI(const char* path);
 
-// ============================================================
-// ИНИЦИАЛИЗАЦИЯ КАМЕРЫ
-// ============================================================
-esp_err_t initCamera() {
-  camera_config_t config = {};
-  config.ledc_channel = LEDC_CHANNEL_0;
-  config.ledc_timer = LEDC_TIMER_0;
-  config.pin_d0 = Y2_GPIO_NUM;
-  config.pin_d1 = Y3_GPIO_NUM;
-  config.pin_d2 = Y4_GPIO_NUM;
-  config.pin_d3 = Y5_GPIO_NUM;
-  config.pin_d4 = Y6_GPIO_NUM;
-  config.pin_d5 = Y7_GPIO_NUM;
-  config.pin_d6 = Y8_GPIO_NUM;
-  config.pin_d7 = Y9_GPIO_NUM;
-  config.pin_xclk = XCLK_GPIO_NUM;
-  config.pin_pclk = PCLK_GPIO_NUM;
-  config.pin_vsync = VSYNC_GPIO_NUM;
-  config.pin_href = HREF_GPIO_NUM;
-  config.pin_sccb_sda = SIOD_GPIO_NUM;
-  config.pin_sccb_scl = SIOC_GPIO_NUM;
-  config.pin_pwdn = PWDN_GPIO_NUM;
-  config.pin_reset = RESET_GPIO_NUM;
-  config.xclk_freq_hz = 10000000;
-  config.pixel_format = PIXFORMAT_JPEG;
-  config.frame_size = FRAMESIZE_QVGA;
-  config.jpeg_quality = 12;
-  config.fb_location = CAMERA_FB_IN_DRAM;
-  config.fb_count = 1;
-  config.grab_mode = CAMERA_GRAB_LATEST;
+const char* rgbModes[] = {"Выкл", "Белый фонарик", "Красный", "Зелёный", "Синий", "Жёлтый", "Фиолетовый", "Бирюзовый", "Радуга", "Стробоскоп", "Дыхание"};
 
-  esp_err_t err = esp_camera_init(&config);
-  if (err == ESP_OK) {
-    sensor_t *s = esp_camera_sensor_get();
-    if (s) {
-      s->set_vflip(s, 1);
-      s->set_hmirror(s, 0);
-    }
-    cameraOn = true;
-  }
-  return err;
+// --- Helper Functions ---
+float getBatteryVoltage() {
+    int mv = analogReadMilliVolts(BAT_PIN);
+    return (mv * 2.0) / 1000.0; // 1:1 Divider
 }
 
-// ============================================================
-// ИНИЦИАЛИЗАЦИЯ SD-КАРТЫ
-// ИСПРАВЛЕНО: убран лишний аргумент nullptr
-// ============================================================
+int getBatteryPercent(float v) {
+    if (v > 4.2) v = 4.2;
+    if (v < 3.2) v = 3.2;
+    return map(v * 100, 320, 420, 0, 100);
+}
+
 bool initSD() {
-  SD_MMC.end();
-  if (!SD_MMC.setPins(SD_CLK, SD_CMD, SD_D0)) return false;
-  const uint32_t freqs[] = {10000, 400};
-  for (int i = 0; i < 2; i++) {
-    if (SD_MMC.begin("/sdcard", true, false, freqs[i])) {
-      if (SD_MMC.cardType() != CARD_NONE) return true;
-      SD_MMC.end();
-    }
-    delay(200);
-  }
-  return false;
+    pinMode(SD_CLK, INPUT_PULLUP);
+    pinMode(SD_CMD, INPUT_PULLUP);
+    pinMode(SD_D0, INPUT_PULLUP);
+    SD_MMC.setPins(SD_CLK, SD_CMD, SD_D0);
+    
+    if (SD_MMC.begin("/sdcard", true, false, 20000000)) return true;
+    if (SD_MMC.begin("/sdcard", true, false, 10000000)) return true;
+    if (SD_MMC.begin("/sdcard", true, false, 400)) return true;
+    return false;
 }
 
-// ============================================================
-// ЧТЕНИЕ НАПРЯЖЕНИЯ БАТАРЕИ (0-100%)
-// ============================================================
-int readBatteryPercent() {
-  long sum = 0;
-  for (int i = 0; i < 16; i++) {
-    sum += analogRead(BAT_ADC_PIN);
-    delayMicroseconds(200);
-  }
-  int avg = sum / 16;
-  // Делитель 1:1 => Vbat = Vadc * 2
-  float vbat = (avg * 3.3f * 2.0f) / 4095.0f;
-  // Диапазон 3.2V (0%) .. 4.2V (100%)
-  if (vbat <= 3.2f) return 0;
-  if (vbat >= 4.2f) return 100;
-  return (int)((vbat - 3.2f) * 100.0f);
+bool initCamera(framesize_t fs) {
+    camera_config_t config;
+    config.ledc_channel = LEDC_CHANNEL_0;
+    config.ledc_timer = LEDC_TIMER_0;
+    config.pin_d0 = Y2_GPIO_NUM; config.pin_d1 = Y3_GPIO_NUM;
+    config.pin_d2 = Y4_GPIO_NUM; config.pin_d3 = Y5_GPIO_NUM;
+    config.pin_d4 = Y6_GPIO_NUM; config.pin_d5 = Y7_GPIO_NUM;
+    config.pin_d6 = Y8_GPIO_NUM; config.pin_d7 = Y9_GPIO_NUM;
+    config.pin_xclk = XCLK_GPIO_NUM; config.pin_pclk = PCLK_GPIO_NUM;
+    config.pin_vsync = VSYNC_GPIO_NUM; config.pin_href = HREF_GPIO_NUM;
+    config.pin_sccb_sda = SIOD_GPIO_NUM; config.pin_sccb_scl = SIOC_GPIO_NUM;
+    config.pin_pwdn = PWDN_GPIO_NUM; config.pin_reset = RESET_GPIO_NUM;
+    config.xclk_freq_hz = 20000000;
+    config.pixel_format = PIXFORMAT_JPEG;
+    config.grab_mode = CAMERA_GRAB_LATEST;
+    config.fb_location = CAMERA_FB_IN_PSRAM;
+    config.jpeg_quality = 10;
+    config.fb_count = 2;
+    config.frame_size = fs;
+
+    return esp_camera_init(&config) == ESP_OK;
 }
 
-// ============================================================
-// СИНХРОНИЗАЦИЯ ВРЕМЕНИ ПО NTP
-// ============================================================
-void syncTime() {
-  configTime(3 * 3600, 0, "pool.ntp.org", "time.nist.gov");
-  lastNtpSync = millis();
+bool tft_output(int16_t x, int16_t y, uint16_t w, uint16_t h, uint16_t* bitmap) {
+    if (y >= tft.height()) return 0;
+    tft.drawRGBBitmap(x, y, bitmap, w, h);
+    return 1;
 }
 
-String getTimeString() {
-  struct tm timeinfo;
-  if (!getLocalTime(&timeinfo, 100)) {
-    return "--:--";
-  }
-  char buf[6];
-  snprintf(buf, sizeof(buf), "%02d:%02d", timeinfo.tm_hour, timeinfo.tm_min);
-  return String(buf);
-}
-
-// ============================================================
-// ПОДКЛЮЧЕНИЕ К WI-FI (2 попытки по 20 секунд)
-// ============================================================
-bool connectWiFi() {
-  if (wifiSSID.length() == 0) return false;
-  WiFi.mode(WIFI_STA);
-  WiFi.setTxPower(WIFI_POWER_8_5dBm); // Минимальный стартовый ток, чтобы не было просадки
-  WiFi.setSleep(false);
-
-  WiFi.disconnect();
-  delay(100);
-  for (int attempt = 0; attempt < 2; attempt++) {
-    WiFi.begin(wifiSSID.c_str(), wifiPass.c_str());
-    unsigned long start = millis();
-    while (WiFi.status() != WL_CONNECTED && millis() - start < 20000) {
-      delay(100);
-    }
-    if (WiFi.status() == WL_CONNECTED) return true;
-    WiFi.disconnect();
-    delay(500);
-  }
-  return false;
-}
-
-// ============================================================
-// ОТРИСОВКА СТАТУС-БАРА (время, Wi-Fi, батарея)
-// ============================================================
-void drawStatusBar() {
-  tft.fillRect(0, 0, SCREEN_WIDTH, STATUS_BAR_H, COLOR_BG_BLACK);
-
-  // ВРЕМЯ СЛЕВА - используется u8g2_font_10x20_t_cyrillic
-  u8g2_display.setFont(u8g2_font_10x20_t_cyrillic);
-  u8g2_display.setForegroundColor(ST77XX_WHITE);
-  u8g2_display.setCursor(6, 17);
-  u8g2_display.print(getTimeString());
-
-  // Wi-Fi справа
-  int wifiX = SCREEN_WIDTH - 70;
-  int wifiY = 8;
-  if (WiFi.status() == WL_CONNECTED) {
-    for (int i = 0; i < 3; i++) {
-      tft.drawCircle(wifiX, wifiY + 4, 3 + i * 3, ST77XX_GREEN);
-    }
-  } else {
-    tft.drawCircle(wifiX, wifiY + 4, 3, ST77XX_RED);
-    tft.drawCircle(wifiX, wifiY + 4, 6, ST77XX_RED);
-    tft.drawCircle(wifiX, wifiY + 4, 9, ST77XX_RED);
-    tft.drawLine(wifiX - 6, wifiY - 2, wifiX + 6, wifiY + 10, ST77XX_RED);
-  }
-
-  // Батарея
-  int batX = SCREEN_WIDTH - 45;
-  int batY = 5;
-  int batW = 28;
-  int batH = 12;
-  int pct = readBatteryPercent();
-
-  tft.drawRect(batX, batY, batW, batH, ST77XX_WHITE);
-  tft.fillRect(batX + batW, batY + 3, 2, 6, ST77XX_WHITE);
-  int fillW = (batW - 4) * pct / 100;
-  uint16_t batColor = pct < 20 ? ST77XX_RED : (pct < 50 ? ST77XX_YELLOW : ST77XX_GREEN);
-  tft.fillRect(batX + 2, batY + 2, fillW, batH - 4, batColor);
-
-  // Процент батареи - используется u8g2_font_6x13_t_cyrillic
-  u8g2_display.setFont(u8g2_font_6x13_t_cyrillic);
-  u8g2_display.setCursor(batX + 6, batY + 10);
-  u8g2_display.print(pct);
-}
-
-// ============================================================
-// ЭКРАН БЛОКИРОВКИ
-// ============================================================
-void openLockAnim() {
-  if (lockAnimFile) {
-    lockAnimFile.close();
-  }
-  lockAnimActive = false;
-
-  if (lockScreenPath.length() == 0) return;
-  if (!sdMounted) return;
-
-  File f = SD_MMC.open(lockScreenPath);
-  if (!f) return;
-
-  String name = lockScreenPath;
-  if (name.endsWith(".mjpeg") || name.endsWith(".MJPEG")) {
-    lockAnimFile = f;
-    lockAnimActive = true;
-  } else {
-    // JPG-файл: показать один раз
-    lockAnimFile = f;
-    lockAnimActive = false;
-  }
-}
-
-void drawLockscreen() {
-  tft.fillScreen(COLOR_BG_BLACK);
-
-  if (lockScreenPath.length() > 0 && sdMounted) {
-    File f = SD_MMC.open(lockScreenPath);
-    if (f) {
-      if (lockScreenPath.endsWith(".mjpeg") || lockScreenPath.endsWith(".MJPEG")) {
-        // Анимация воспроизводится в loop
-        openLockAnim();
+bool drawJpgFromSDMMC(const char* path, int x, int y) {
+    File f = SD_MMC.open(path);
+    if (!f) return false;
+    size_t size = f.size();
+    uint8_t* buf = (uint8_t*)ps_malloc(size);
+    if (!buf) {
         f.close();
-      } else {
-        // ИСПРАВЛЕНО: читаем JPG в буфер памяти
-        size_t fileSize = f.size();
-        uint8_t* buf = (uint8_t*)ps_malloc(fileSize);
-        if (!buf) {
-          buf = (uint8_t*)malloc(fileSize);
+        return false;
+    }
+    f.read(buf, size);
+    f.close();
+    TJpgDec.drawJpg(x, y, buf, size);
+    free(buf);
+    return true;
+}
+
+void drawStatusBar() {
+    tft.fillRect(0, 0, 320, 22, COLOR_BLACK);
+    
+    struct tm timeinfo;
+    if (getLocalTime(&timeinfo)) {
+        char timeStr[6];
+        strftime(timeStr, sizeof(timeStr), "%H:%M", &timeinfo);
+        u8g2.setFont(u8g2_font_6x13_t_cyrillic);
+        u8g2.setForegroundColor(COLOR_WHITE);
+        u8g2.setCursor(5, 15);
+        u8g2.print(timeStr);
+    }
+    
+    int wx = 250;
+    int wy = 6;
+    if (wifiConnected) {
+        tft.drawCircle(wx, wy + 10, 8, COLOR_GREEN);
+        tft.drawCircle(wx, wy + 10, 5, COLOR_GREEN);
+        tft.drawCircle(wx, wy + 10, 2, COLOR_GREEN);
+    } else {
+        tft.drawCircle(wx, wy + 10, 8, COLOR_RED);
+        tft.drawLine(wx - 6, wy + 4, wx + 6, wy + 16, COLOR_RED);
+    }
+    
+    int bx = 270, by = 6, bw = 24, bh = 12;
+    tft.drawRect(bx, by, bw, bh, COLOR_WHITE);
+    tft.fillRect(bx + bw, by + 3, 2, 6, COLOR_WHITE);
+    
+    float vbat = getBatteryVoltage();
+    int vpercent = getBatteryPercent(vbat);
+    int fillW = map(vpercent, 0, 100, 0, bw - 4);
+    uint16_t batColor = (vpercent > 20) ? COLOR_GREEN : COLOR_RED;
+    tft.fillRect(bx + 2, by + 2, fillW, bh - 4, batColor);
+    
+    char percStr[6];
+    sprintf(percStr, "%d%%", vpercent);
+    u8g2.setFont(u8g2_font_6x13_t_cyrillic);
+    u8g2.setForegroundColor(COLOR_WHITE);
+    u8g2.setCursor(300, 15);
+    u8g2.print(percStr);
+}
+
+void drawMainScreen() {
+    tft.fillScreen(COLOR_BLACK);
+    drawStatusBar();
+    
+    int cardW = 90, cardH = 90, spacing = 12;
+    int startX = (320 - (3 * cardW + 2 * spacing)) / 2;
+    int startY = 60;
+    
+    const char* icons[] = {"/icons/camera.jpg", "/icons/ai.jpg", "/icons/settings.jpg"};
+    const char* labels[] = {"Камера", "ИИ-Чат", "Настройки"};
+    
+    for (int i = 0; i < 3; i++) {
+        int x = startX + i * (cardW + spacing);
+        tft.fillRoundRect(x, startY, cardW, cardH, 12, COLOR_FALLBACK_BG);
+        
+        bool hasIcon = false;
+        if (sdCardAvailable) {
+            File f = SD_MMC.open(icons[i]);
+            if (f) {
+                f.close();
+                hasIcon = true;
+                drawJpgFromSDMMC(icons[i], x + 9, startY + 9);
+                tft.drawRoundRect(x + 9, startY + 9, 72, 72, 8, COLOR_BLACK); 
+            }
+        }
+        if (!hasIcon) {
+            tft.drawCircle(x + 45, startY + 35, 15, COLOR_GRAY);
+            tft.drawLine(x + 35, startY + 35, x + 55, startY + 35, COLOR_GRAY);
+            tft.drawLine(x + 45, startY + 25, x + 45, startY + 45, COLOR_GRAY);
         }
         
-        if (buf) {
-          f.read(buf, fileSize);
-          f.close();
-          
-          TJpgDec.setSwapBytes(true);
-          TJpgDec.drawJpg(0, 0, buf, fileSize);
-          free(buf);
-        } else {
-          f.close();
-          // Не удалось выделить память
-          u8g2_display.setFont(u8g2_font_10x20_t_cyrillic);
-          u8g2_display.setForegroundColor(ST77XX_WHITE);
-          u8g2_display.setCursor(60, 115);
-          u8g2_display.print("Нажмите среднюю");
-          u8g2_display.setCursor(85, 135);
-          u8g2_display.print("кнопку");
+        u8g2.setFont(u8g2_font_6x13_t_cyrillic);
+        u8g2.setForegroundColor(COLOR_WHITE);
+        int tw = u8g2.getUTF8Width(labels[i]);
+        u8g2.setCursor(x + (cardW - tw)/2, startY + cardH + 15);
+        u8g2.print(labels[i]);
+        
+        if (i == menuIndex) {
+            tft.drawRoundRect(x - 2, startY - 2, cardW + 4, cardH + 4, 14, COLOR_WHITE);
         }
-      }
-    } else {
-      // Файл не найден
-      tft.fillScreen(COLOR_BG_BLACK);
-      u8g2_display.setFont(u8g2_font_10x20_t_cyrillic);
-      u8g2_display.setForegroundColor(ST77XX_WHITE);
-      u8g2_display.setCursor(60, 115);
-      u8g2_display.print("Нажмите среднюю");
-      u8g2_display.setCursor(85, 135);
-      u8g2_display.print("кнопку");
     }
-  } else {
-    // Нет заставки
-    u8g2_display.setFont(u8g2_font_10x20_t_cyrillic);
-    u8g2_display.setForegroundColor(ST77XX_WHITE);
-    u8g2_display.setCursor(60, 115);
-    u8g2_display.print("Нажмите среднюю");
-    u8g2_display.setCursor(85, 135);
-    u8g2_display.print("кнопку");
-  }
 }
 
-void updateLockAnimation() {
-  if (!lockAnimActive || !lockAnimFile) return;
-
-  if (millis() - lastLockAnimation < 40) return;
-  lastLockAnimation = millis();
-
-  // Найти начало следующего JPEG-кадра (FF D8 ... FF D9)
-  uint8_t header[2];
-  bool foundStart = false;
-
-  // Ищем маркер начала FFD8
-  while (lockAnimFile.available() > 2) {
-    lockAnimFile.read(header, 2);
-    if (header[0] == 0xFF && header[1] == 0xD8) {
-      foundStart = true;
-      break;
-    }
-  }
-
-  if (!foundStart) {
-    // Конец файла - зацикливаем
-    lockAnimFile.seek(0);
-    while (lockAnimFile.available() > 2) {
-      lockAnimFile.read(header, 2);
-      if (header[0] == 0xFF && header[1] == 0xD8) {
-        foundStart = true;
-        break;
-      }
-    }
-    if (!foundStart) {
-      lockAnimActive = false;
-      lockAnimFile.close();
-      return;
-    }
-  }
-
-  // Считываем весь JPEG-кадр
-  size_t bufSize = 64 * 1024;
-  uint8_t* buf = (uint8_t*)ps_malloc(bufSize);
-  if (!buf) {
-    buf = (uint8_t*)malloc(bufSize);
-  }
-  if (!buf) return;
-
-  buf[0] = 0xFF;
-  buf[1] = 0xD8;
-  size_t pos = 2;
-
-  while (pos < bufSize && lockAnimFile.available()) {
-    uint8_t b = lockAnimFile.read();
-    buf[pos++] = b;
-    if (pos >= 2 && buf[pos - 2] == 0xFF && buf[pos - 1] == 0xD9) {
-      break;
-    }
-  }
-
-  TJpgDec.setSwapBytes(true);
-  TJpgDec.drawJpg(0, 0, buf, pos);
-  free(buf);
-}
-
-// ============================================================
-// ГЛАВНЫЙ ЭКРАН (3 иконки)
-// ============================================================
-void drawIconCamera(int x, int y, bool selected) {
-  tft.fillRoundRect(x, y, ICON_SIZE, ICON_SIZE, 18, tft_color565_static(34, 34, 34));
-  if (selected) {
-    tft.drawRoundRect(x - 2, y - 2, ICON_SIZE + 4, ICON_SIZE + 4, 20, ST77XX_WHITE);
-  }
-  int cx = x + ICON_SIZE / 2;
-  int cy = y + ICON_SIZE / 2;
-  // Объектив
-  tft.drawCircle(cx, cy, 22, ST77XX_LIGHTGREY);
-  tft.drawCircle(cx, cy, 16, ST77XX_LIGHTGREY);
-  tft.fillCircle(cx, cy, 10, tft_color565_static(80, 80, 80));
-  // Блик
-  tft.fillCircle(cx + 10, cy - 12, 3, ST77XX_WHITE);
-  // Индикатор
-  tft.fillCircle(x + ICON_SIZE - 12, y + 12, 4, ST77XX_ORANGE);
-}
-
-void drawIconChat(int x, int y, bool selected) {
-  tft.fillRoundRect(x, y, ICON_SIZE, ICON_SIZE, 18, tft_color565_static(24, 24, 24));
-  tft.drawRoundRect(x, y, ICON_SIZE, ICON_SIZE, 18, tft_color565_static(60, 60, 60));
-  if (selected) {
-    tft.drawRoundRect(x - 2, y - 2, ICON_SIZE + 4, ICON_SIZE + 4, 20, ST77XX_WHITE);
-  }
-  int cx = x + ICON_SIZE / 2;
-  int cy = y + ICON_SIZE / 2;
-  // Четырёхлучевая звезда Gemini
-  tft.fillRect(cx - 2, cy - 18, 4, 36, ST77XX_RED);
-  tft.fillRect(cx - 18, cy - 2, 36, 4, ST77XX_BLUE);
-  tft.fillRect(cx - 2, cy - 12, 4, 24, ST77XX_YELLOW);
-  tft.fillRect(cx - 12, cy - 2, 24, 4, ST77XX_GREEN);
-}
-
-void drawIconSettings(int x, int y, bool selected) {
-  tft.fillRoundRect(x, y, ICON_SIZE, ICON_SIZE, 18, tft_color565_static(110, 112, 117));
-  if (selected) {
-    tft.drawRoundRect(x - 2, y - 2, ICON_SIZE + 4, ICON_SIZE + 4, 20, ST77XX_WHITE);
-  }
-  int cx = x + ICON_SIZE / 2;
-  int cy = y + ICON_SIZE / 2;
-  // Шестерёнка
-  for (int i = 0; i < 8; i++) {
-    float a = i * 2 * PI / 8;
-    int x1 = cx + cos(a) * 18;
-    int y1 = cy + sin(a) * 18;
-    int x2 = cx + cos(a) * 24;
-    int y2 = cy + sin(a) * 24;
-    tft.drawLine(x1, y1, x2, y2, ST77XX_WHITE);
-    tft.fillCircle(x2, y2, 3, ST77XX_WHITE);
-  }
-  tft.fillCircle(cx, cy, 12, ST77XX_WHITE);
-  tft.fillCircle(cx, cy, 6, tft_color565_static(110, 112, 117));
-}
-
-void drawHomescreen() {
-  tft.fillScreen(COLOR_BG_BLACK);
-  drawStatusBar();
-
-  int totalW = ICONS_COUNT * ICON_SIZE + (ICONS_COUNT - 1) * ICON_GAP;
-  int startX = (SCREEN_WIDTH - totalW) / 2;
-  int startY = STATUS_BAR_H + 25;
-
-  for (int i = 0; i < ICONS_COUNT; i++) {
-    int x = startX + i * (ICON_SIZE + ICON_GAP);
-    int y = startY;
-    if (i == 0) drawIconCamera(x, y, homeSelection == i);
-    else if (i == 1) drawIconChat(x, y, homeSelection == i);
-    else if (i == 2) drawIconSettings(x, y, homeSelection == i);
-  }
-
-  // Подписи - используется u8g2_font_6x13_t_cyrillic
-  u8g2_display.setFont(u8g2_font_6x13_t_cyrillic);
-  u8g2_display.setForegroundColor(ST77XX_WHITE);
-  int labelY = startY + ICON_SIZE + 18;
-
-  u8g2_display.setCursor(startX + 15, labelY);
-  u8g2_display.print("Камера");
-
-  u8g2_display.setCursor(startX + ICON_SIZE + ICON_GAP + 18, labelY);
-  u8g2_display.print("ИИ-чат");
-
-  u8g2_display.setCursor(startX + 2 * (ICON_SIZE + ICON_GAP) + 5, labelY);
-  u8g2_display.print("Настройки");
-}
-
-// ============================================================
-// КАМЕРА (видоискатель)
-// ============================================================
-void drawCameraViewfinder() {
-  // Видоискатель на весь экран (без статус-бара)
-}
-
-void updateCameraFrame() {
-  if (!cameraOn) return;
-  camera_fb_t *fb = esp_camera_fb_get();
-  if (fb) {
-    TJpgDec.setSwapBytes(false);
-    TJpgDec.drawJpg(0, 0, fb->buf, fb->len);
-    esp_camera_fb_return(fb);
-  }
-  // Зелёная рамка прицела
-  int cx = SCREEN_WIDTH / 2;
-  int cy = SCREEN_HEIGHT / 2;
-  int cs = 20;
-  tft.drawLine(cx - cs, cy - cs, cx - cs + 12, cy - cs, ST77XX_GREEN);
-  tft.drawLine(cx - cs, cy - cs, cx - cs, cy - cs + 12, ST77XX_GREEN);
-  tft.drawLine(cx + cs, cy - cs, cx + cs - 12, cy - cs, ST77XX_GREEN);
-  tft.drawLine(cx + cs, cy - cs, cx + cs, cy - cs + 12, ST77XX_GREEN);
-  tft.drawLine(cx - cs, cy + cs, cx - cs + 12, cy + cs, ST77XX_GREEN);
-  tft.drawLine(cx - cs, cy + cs, cx - cs, cy + cs - 12, ST77XX_GREEN);
-  tft.drawLine(cx + cs, cy + cs, cx + cs - 12, cy + cs, ST77XX_GREEN);
-  tft.drawLine(cx + cs, cy + cs, cx + cs, cy + cs - 12, ST77XX_GREEN);
-  tft.drawLine(cx - 5, cy, cx + 5, cy, ST77XX_GREEN);
-  tft.drawLine(cx, cy - 5, cx, cy + 5, ST77XX_GREEN);
-}
-
-void takePhotoAndSwitchToChat() {
-  if (!cameraOn) {
-    switchState(STATE_CHAT);
-    return;
-  }
-
-  // Максимальное качество
-  sensor_t *s = esp_camera_sensor_get();
-  if (s) {
-    s->set_framesize(s, FRAMESIZE_VGA);
-    s->set_quality(s, 10);
-  }
-  delay(300);
-
-  camera_fb_t *fb = esp_camera_fb_get();
-  if (!fb) {
-    switchState(STATE_CHAT);
-    return;
-  }
-
-  // ИСПРАВЛЕНО: удалён первый лишний вызов esp_camera_fb_return(fb)
-  // Копируем данные во временный буфер
-  uint8_t* tempBuf = (uint8_t*)ps_malloc(fb->len);
-  if (!tempBuf) tempBuf = (uint8_t*)malloc(fb->len);
-  size_t tempLen = 0;
-  if (tempBuf) {
-    memcpy(tempBuf, fb->buf, fb->len);
-    tempLen = fb->len;
-  }
-  esp_camera_fb_return(fb); // Только один вызов после memcpy
-
-  // Немедленно выключаем камеру
-  esp_camera_deinit();
-  cameraOn = false;
-
-  // Отправляем в API и переходим в чат
-  if (tempBuf && tempLen > 0) {
-    // Формируем запрос синхронно
-    String base64Image = base64::encode(tempBuf, tempLen);
-    free(tempBuf);
-
-    String prompt = "Реши задачу с фото кратко и по шагам.";
-    String payload = "{\"model\":\"" + apiModel + "\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"" + prompt + "\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/jpeg;base64," + base64Image + "\"}}]}],\"max_tokens\":1000}";
-
-    base64Image = "";
-
-    HTTPClient http;
-    http.setReuse(false);
-    http.setTimeout(60000);
-    WiFiClientSecure sec;
-    sec.setInsecure();
-    WiFiClient plain;
-    WiFiClient* cli = apiUrl.startsWith("https") ? (WiFiClient*)&sec : (WiFiClient*)&plain;
-
-    String answer = "Ошибка запроса";
-    if (http.begin(*cli, apiUrl)) {
-      http.addHeader("Content-Type", "application/json");
-      http.addHeader("Authorization", "Bearer " + apiKey);
-      int code = http.POST(payload);
-      if (code == 200) {
-        String body = http.getString();
-        int start = body.indexOf("\"content\":\"");
-        if (start != -1) {
-          start += 11;
-          int end = body.indexOf("\"", start);
-          while (end != -1 && body.charAt(end - 1) == '\\') {
-            end = body.indexOf("\"", end + 1);
-          }
-          if (end != -1) {
-            answer = body.substring(start, end);
-            answer.replace("\\n", "\n");
-            answer.replace("\\\"", "\"");
-          }
-        }
-      } else {
-        answer = "Ошибка HTTP " + String(code);
-      }
-      http.end();
-    }
-    payload = "";
-
-    // Сохраняем на SD
-    if (sdMounted) {
-      if (!SD_MMC.exists("/history")) SD_MMC.mkdir("/history");
-      // Ищем следующий индекс
-      int idx = 1;
-      File root = SD_MMC.open("/history");
-      if (root) {
-        while (File f = root.openNextFile()) {
-          String n = f.name();
-          f.close();
-          if (n.indexOf("ans_") >= 0) {
-            int p = n.lastIndexOf('.');
-            int s2 = n.indexOf("ans_") + 4;
-            if (p > s2) {
-              int v = n.substring(s2, p).toInt();
-              if (v >= idx) idx = v + 1;
+void drawLockScreen() {
+    tft.fillScreen(COLOR_BLACK);
+    if (strlen(lockScreenFile) == 0 && sdCardAvailable) {
+        File root = SD_MMC.open("/lock screen");
+        if (root && root.isDirectory()) {
+            File file = root.openNextFile();
+            while(file) {
+                String name = file.name();
+                if (name.endsWith(".jpg") || name.endsWith(".mjpeg")) {
+                    strcpy(lockScreenFile, file.path());
+                    prefs.putString("lockscreen", lockScreenFile);
+                    break;
+                }
+                file = root.openNextFile();
             }
-          }
         }
-        root.close();
-      }
-      File af = SD_MMC.open("/history/ans_" + String(idx) + ".txt", FILE_WRITE);
-      if (af) { af.print(answer); af.close(); }
-      archiveIndex = idx;
-      maxArchiveIndex = idx;
+        if (root) root.close();
     }
-
-    currentChatAnswer = answer;
-  } else {
-    currentChatAnswer = "Ошибка съёмки.";
-    if (tempBuf) free(tempBuf);
-  }
-
-  switchState(STATE_CHAT);
-}
-
-// ============================================================
-// ИИ-ЧАТ (просмотр ответа)
-// ============================================================
-int countChatLines(const String& text) {
-  int lines = 1;
-  for (size_t i = 0; i < text.length(); i++) {
-    if (text[i] == '\n') lines++;
-  }
-  return lines;
-}
-
-String getChatPage(const String& text, int page) {
-  const int LPP = 18;
-  int startLine = page * LPP;
-  int endLine = startLine + LPP;
-  String out;
-  int line = 0;
-  bool want = (line >= startLine && line < endLine);
-
-  for (size_t i = 0; i < text.length(); i++) {
-    char c = text[i];
-    if (c == '\n') {
-      if (want) out += c;
-      line++;
-      if (line >= endLine) break;
-      want = (line >= startLine && line < endLine);
+    
+    if (strlen(lockScreenFile) > 0) {
+        String fname = String(lockScreenFile);
+        lockScreenIsMjpeg = fname.endsWith(".mjpeg");
+        if (!lockScreenIsMjpeg) {
+            drawJpgFromSDMMC(lockScreenFile, 0, 0);
+        }
     } else {
-      if (want) out += c;
+        u8g2.setFont(u8g2_font_6x13_t_cyrillic);
+        u8g2.setForegroundColor(COLOR_GRAY);
+        String txt = "Нажмите среднюю кнопку";
+        int tw = u8g2.getUTF8Width(txt.c_str());
+        u8g2.setCursor((320 - tw)/2, 220);
+        u8g2.print(txt);
     }
-  }
-  return out;
-}
-
-void drawChatScreen() {
-  tft.fillScreen(COLOR_BG_BLACK);
-  drawStatusBar();
-
-  // Полоска с номером страницы и записи
-  tft.fillRect(0, STATUS_BAR_H, SCREEN_WIDTH, 16, tft_color565_static(30, 30, 32));
-  u8g2_display.setFont(u8g2_font_6x13_t_cyrillic);
-  u8g2_display.setForegroundColor(ST77XX_LIGHTGREY);
-
-  String pageInfo = "Стр. " + String(currentPage + 1) + "/" + String(totalPages);
-  u8g2_display.setCursor(6, STATUS_BAR_H + 12);
-  u8g2_display.print(pageInfo);
-
-  String recInfo = "#" + String(archiveIndex);
-  u8g2_display.setCursor(SCREEN_WIDTH - 50, STATUS_BAR_H + 12);
-  u8g2_display.print(recInfo);
-
-  // Скроллбар справа
-  int barX = SCREEN_WIDTH - 4;
-  int barY = STATUS_BAR_H + 20;
-  int barH = SCREEN_HEIGHT - barY - 4;
-  tft.fillRect(barX, barY, 2, barH, tft_color565_static(60, 60, 60));
-  if (totalPages > 1) {
-    int th = max(20, barH / totalPages);
-    int ty = barY + (currentPage * (barH - th)) / (totalPages - 1);
-    tft.fillRect(barX, ty, 2, th, ST77XX_WHITE);
-  }
-
-  // Текст - используется u8g2_font_6x13_t_cyrillic
-  u8g2_display.setFont(u8g2_font_6x13_t_cyrillic);
-  u8g2_display.setForegroundColor(ST77XX_WHITE);
-  u8g2_display.setCursor(6, STATUS_BAR_H + 32);
-  String page = getChatPage(currentChatAnswer, currentPage);
-  u8g2_display.print(page);
-
-  // Подсказка внизу
-  tft.fillRect(0, SCREEN_HEIGHT - 14, SCREEN_WIDTH, 14, tft_color565_static(28, 28, 30));
-  u8g2_display.setFont(u8g2_font_6x13_t_cyrillic);
-  u8g2_display.setForegroundColor(ST77XX_LIGHTGREY);
-  u8g2_display.setCursor(6, SCREEN_HEIGHT - 4);
-  u8g2_display.print("Ср:назад | Вверх/Вниз:листать");
-}
-
-String loadAnswerFromSD(int index) {
-  if (!sdMounted) return "SD-карта недоступна.";
-  String path = "/history/ans_" + String(index) + ".txt";
-  File f = SD_MMC.open(path);
-  if (!f) return "Запись не найдена.";
-  String content = f.readString();
-  f.close();
-  return content.length() > 0 ? content : "Пустая запись.";
-}
-
-// ============================================================
-// НАСТРОЙКИ - ГЛАВНОЕ МЕНЮ
-// ============================================================
-void drawSettingsMenuItem(int y, uint16_t bgColor, const String& icon, const String& label, const String& right, bool selected) {
-  int x = 8;
-  int w = SCREEN_WIDTH - 16;
-  int h = 44;
-  tft.fillRoundRect(x, y, w, h, 10, bgColor);
-  if (selected) {
-    tft.drawRoundRect(x - 1, y - 1, w + 2, h + 2, 10, ST77XX_WHITE);
-  }
-
-  // Иконка слева (цветной квадрат)
-  int iconX = x + 8;
-  int iconY = y + 8;
-  int iconS = 28;
-  tft.fillRoundRect(iconX, iconY, iconS, iconS, 6, bgColor);
-
-  u8g2_display.setFont(u8g2_font_10x20_t_cyrillic);
-  u8g2_display.setForegroundColor(ST77XX_WHITE);
-  u8g2_display.setCursor(iconX + 8, iconY + 20);
-  u8g2_display.print(icon);
-
-  u8g2_display.setFont(u8g2_font_6x13_t_cyrillic);
-  u8g2_display.setForegroundColor(ST77XX_WHITE);
-  u8g2_display.setCursor(iconX + iconS + 10, y + 20);
-  u8g2_display.print(label);
-
-  u8g2_display.setFont(u8g2_font_6x13_t_cyrillic);
-  u8g2_display.setForegroundColor(ST77XX_LIGHTGREY);
-  u8g2_display.setCursor(x + w - 60, y + 20);
-  u8g2_display.print(right);
-
-  // Стрелка >
-  tft.drawLine(x + w - 12, y + h / 2 - 4, x + w - 8, y + h / 2, ST77XX_LIGHTGREY);
-  tft.drawLine(x + w - 8, y + h / 2, x + w - 12, y + h / 2 + 4, ST77XX_LIGHTGREY);
 }
 
 void drawSettingsScreen() {
-  tft.fillScreen(COLOR_BG_BLACK);
-  drawStatusBar();
-
-  u8g2_display.setFont(u8g2_font_10x20_t_cyrillic);
-  u8g2_display.setForegroundColor(ST77XX_WHITE);
-  u8g2_display.setCursor(10, STATUS_BAR_H + 25);
-  u8g2_display.print("Настройки");
-
-  int y = STATUS_BAR_H + 40;
-  int spacing = 50;
-
-  String items[][4] = {
-    {"W", "Wi-Fi и API", wifiConnected ? "Вкл." : "Откл.", ""},
-    {"S", "RGB подсветка", "", ""},
-    {"L", "Стиль блокировки", "", ""},
-    {"B", "Эконом-режим", ecoMode ? "Вкл" : "Выкл", ""},
-    {"i", "О системе", "", ""}
-  };
-  uint16_t colors[] = {
-    COLOR_ACCENT_BLUE, COLOR_ACCENT_YELLOW, COLOR_ACCENT_ORANGE,
-    COLOR_ACCENT_GREEN, tft_color565_static(120, 120, 125)
-  };
-
-  for (int i = 0; i < 5; i++) {
-    drawSettingsMenuItem(y + i * spacing, colors[i], items[i][0], items[i][1], items[i][2], settingsSelection == i);
-  }
-}
-
-// ============================================================
-// НАСТРОЙКИ - РЕЖИМ ТОЧКИ ДОСТУПА
-// ============================================================
-void startAPMode() {
-  WiFi.mode(WIFI_AP);
-  WiFi.softAP("ESP32-AI-Setup", "12345678");
-  IPAddress ip(192, 168, 4, 1);
-  WiFi.softAPConfig(ip, ip, IPAddress(255, 255, 255, 0));
-  delay(100);
-  dnsServer.start(53, "*", WiFi.softAPIP());
-
-  server.on("/", []() {
-    String html = "<!DOCTYPE html><html><head><meta charset='UTF-8'>";
-    html += "<meta name='viewport' content='width=device-width, initial-scale=1'>";
-    html += "<title>ESP32 AI Setup</title></head><body>";
-    html += "<h1>Настройка ESP32-AI</h1>";
-    html += "<form method='POST' action='/save'>";
-    html += "<label>SSID Wi-Fi:</label><br>";
-    html += "<input type='text' name='ssid' value='" + wifiSSID + "'><br><br>";
-    html += "<label>Пароль Wi-Fi:</label><br>";
-    html += "<input type='password' name='pass'><br><br>";
-    html += "<label>URL API:</label><br>";
-    html += "<input type='text' name='url' value='" + apiUrl + "'><br><br>";
-    html += "<label>API-ключ:</label><br>";
-    html += "<input type='password' name='key'><br><br>";
-    html += "<label>Модель:</label><br>";
-    html += "<input type='text' name='model' value='" + apiModel + "'><br><br>";
-    html += "<input type='submit' value='Сохранить'>";
-    html += "</form></body></html>";
-    server.send(200, "text/html", html);
-  });
-
-  server.on("/save", HTTP_POST, []() {
-    String newSSID = server.arg("ssid");
-    String newPass = server.arg("pass");
-    String newURL = server.arg("url");
-    String newKey = server.arg("key");
-    String newModel = server.arg("model");
-
-    prefs.begin("ai_config", false);
-    if (newSSID.length() > 0) prefs.putString("ssid", newSSID);
-    if (newPass.length() > 0) prefs.putString("pass", newPass);
-    if (newURL.length() > 0) prefs.putString("url", newURL);
-    if (newKey.length() > 0) prefs.putString("key", newKey);
-    if (newModel.length() > 0) prefs.putString("model", newModel);
-    prefs.end();
-
-    server.send(200, "text/html", "<h1>Сохранено. Перезагрузка...</h1>");
-    delay(1000);
-    ESP.restart();
-  });
-
-  server.onNotFound([]() {
-    server.sendHeader("Location", "http://192.168.4.1/", true);
-    server.send(302, "text/plain", "");
-  });
-
-  server.begin();
-  apModeActive = true;
-}
-
-void drawAPModeScreen() {
-  tft.fillScreen(COLOR_BG_BLACK);
-  u8g2_display.setFont(u8g2_font_10x20_t_cyrillic);
-  u8g2_display.setForegroundColor(ST77XX_YELLOW);
-  u8g2_display.setCursor(50, 30);
-  u8g2_display.print("Режим настройки");
-
-  u8g2_display.setFont(u8g2_font_10x20_t_cyrillic);
-  u8g2_display.setForegroundColor(ST77XX_CYAN);
-  u8g2_display.setCursor(10, 70);
-  u8g2_display.print("SSID:");
-  u8g2_display.setForegroundColor(ST77XX_WHITE);
-  u8g2_display.setCursor(10, 90);
-  u8g2_display.print("ESP32-AI-Setup");
-
-  u8g2_display.setForegroundColor(ST77XX_CYAN);
-  u8g2_display.setCursor(10, 120);
-  u8g2_display.print("Пароль:");
-  u8g2_display.setForegroundColor(ST77XX_WHITE);
-  u8g2_display.setCursor(10, 140);
-  u8g2_display.print("12345678");
-
-  u8g2_display.setForegroundColor(ST77XX_CYAN);
-  u8g2_display.setCursor(10, 170);
-  u8g2_display.print("Адрес:");
-  u8g2_display.setForegroundColor(ST77XX_WHITE);
-  u8g2_display.setCursor(10, 190);
-  u8g2_display.print("192.168.4.1");
-}
-
-// ============================================================
-// НАСТРОЙКИ - RGB
-// ============================================================
-void setRgbColor(int mode) {
-  rgbMode = mode;
-  switch (mode) {
-    case 0: neopixelWrite(NEOPIXEL_PIN, 0, 0, 0); break;
-    case 1: neopixelWrite(NEOPIXEL_PIN, 255, 255, 255); break;
-    case 2: neopixelWrite(NEOPIXEL_PIN, 255, 0, 0); break;
-    case 3: neopixelWrite(NEOPIXEL_PIN, 0, 255, 0); break;
-    case 4: neopixelWrite(NEOPIXEL_PIN, 0, 0, 255); break;
-    case 5: neopixelWrite(NEOPIXEL_PIN, 255, 255, 0); break;
-    case 6: neopixelWrite(NEOPIXEL_PIN, 255, 0, 255); break;
-    case 7: neopixelWrite(NEOPIXEL_PIN, 0, 255, 255); break;
-  }
-}
-
-void updateRgbAnimation() {
-  if (rgbMode < 8) return;
-  unsigned long now = millis();
-
-  if (rgbMode == 8) {
-    // Радуга
-    if (now - lastRgbUpdate < 50) return;
-    lastRgbUpdate = now;
-    static int hue = 0;
-    hue = (hue + 5) % 360;
-    float h = hue / 60.0f;
-    int i = (int)h;
-    float f = h - i;
-    int q = (int)(255 * (1 - f));
-    int t = (int)(255 * f);
-    int r = 0, g = 0, b = 0;
-    switch (i % 6) {
-      case 0: r = 255; g = t; b = 0; break;
-      case 1: r = q; g = 255; b = 0; break;
-      case 2: r = 0; g = 255; b = t; break;
-      case 3: r = 0; g = q; b = 255; break;
-      case 4: r = t; g = 0; b = 255; break;
-      case 5: r = 255; g = 0; b = q; break;
+    tft.fillScreen(COLOR_BLACK);
+    drawStatusBar();
+    
+    u8g2.setFont(u8g2_font_7x14B_t_cyrillic);
+    u8g2.setForegroundColor(COLOR_WHITE);
+    u8g2.setCursor(10, 40);
+    u8g2.print("Настройки");
+    
+    const char* items[] = {"Wi-Fi и API", "Стиль блокировки", "RGB подсветка", "Эконом-режим", "Диагностика"};
+    uint16_t iconColors[] = {COLOR_BLUE, COLOR_YELLOW, COLOR_MAGENTA, COLOR_GREEN, COLOR_CYAN};
+    
+    for (int i = 0; i < 5; i++) {
+        int y = 60 + i * 35;
+        uint16_t bg = (i == settingsIndex) ? 0x2C2C2E : COLOR_CARD_BG;
+        tft.fillRoundRect(10, y, 300, 30, 8, bg);
+        tft.fillCircle(25, y + 15, 8, iconColors[i]); 
+        
+        u8g2.setFont(u8g2_font_6x13_t_cyrillic);
+        u8g2.setForegroundColor(COLOR_WHITE);
+        u8g2.setCursor(45, y + 20);
+        u8g2.print(items[i]);
+        
+        if (i == 3) {
+            tft.fillRoundRect(260, y + 8, 30, 14, 7, ecoMode ? COLOR_GREEN : COLOR_GRAY);
+            tft.fillCircle(ecoMode ? 283 : 267, y + 15, 5, COLOR_WHITE);
+        }
     }
-    neopixelWrite(NEOPIXEL_PIN, r, g, b);
-  } else if (rgbMode == 9) {
-    // Стробоскоп
-    if (now - lastRgbUpdate < 100) return;
-    lastRgbUpdate = now;
-    static bool on = false;
-    on = !on;
-    neopixelWrite(NEOPIXEL_PIN, on ? 255 : 0, on ? 255 : 0, on ? 255 : 0);
-  } else if (rgbMode == 10) {
-    // Дыхание
-    if (now - lastRgbUpdate < 30) return;
-    lastRgbUpdate = now;
-    static int breath = 0;
-    static int dir = 1;
-    breath += dir;
-    if (breath >= 255) dir = -1;
-    if (breath <= 0) dir = 1;
-    neopixelWrite(NEOPIXEL_PIN, breath, breath / 2, 0);
-  }
 }
 
-void drawRgbScreen() {
-  tft.fillScreen(COLOR_BG_BLACK);
-  drawStatusBar();
-
-  u8g2_display.setFont(u8g2_font_10x20_t_cyrillic);
-  u8g2_display.setForegroundColor(ST77XX_WHITE);
-  u8g2_display.setCursor(10, STATUS_BAR_H + 25);
-  u8g2_display.print("RGB подсветка");
-
-  const char* names[] = {"Выкл", "Белый", "Красный", "Зелёный", "Синий", "Жёлтый", "Фиолет.", "Бирюза", "Радуга", "Стробоск", "Дыхание"};
-  int y = STATUS_BAR_H + 40;
-  u8g2_display.setFont(u8g2_font_6x13_t_cyrillic);
-
-  for (int i = 0; i < 11; i++) {
-    tft.fillRect(10, y + i * 18, 8, 8,
-      i == 0 ? COLOR_BG_BLACK :
-      i == 1 ? ST77XX_WHITE :
-      i == 2 ? ST77XX_RED :
-      i == 3 ? ST77XX_GREEN :
-      i == 4 ? ST77XX_BLUE :
-      i == 5 ? ST77XX_YELLOW :
-      i == 6 ? COLOR_ACCENT_PURPLE :
-      i == 7 ? COLOR_ACCENT_CYAN :
-      i == 8 ? ST77XX_MAGENTA :
-      i == 9 ? ST77XX_LIGHTGREY : ST77XX_ORANGE
-    );
-
-    u8g2_display.setForegroundColor(settingsSelection == i ? ST77XX_WHITE : ST77XX_LIGHTGREY);
-    u8g2_display.setCursor(24, y + i * 18 + 10);
-    u8g2_display.print(names[i]);
-
-    if (i == rgbMode) {
-      u8g2_display.setCursor(SCREEN_WIDTH - 30, y + i * 18 + 10);
-      u8g2_display.print("*");
+int drawWrappedText(String text, int x, int y, int maxW, int lineHeight) {
+    int currentY = y;
+    String currentLine = "";
+    for (int i = 0; i < text.length(); i++) {
+        char c = text[i];
+        String testLine = currentLine + c;
+        int w = u8g2.getUTF8Width(testLine.c_str());
+        if (w > maxW && currentLine.length() > 0) {
+            if (currentY >= 45 && currentY <= 240) {
+                u8g2.setCursor(x, currentY);
+                u8g2.print(currentLine);
+            }
+            currentY += lineHeight;
+            currentLine = String(c);
+        } else {
+            currentLine = testLine;
+        }
     }
-  }
+    if (currentLine.length() > 0) {
+        if (currentY >= 45 && currentY <= 240) {
+            u8g2.setCursor(x, currentY);
+            u8g2.print(currentLine);
+        }
+        currentY += lineHeight;
+    }
+    return currentY;
 }
 
-// ============================================================
-// НАСТРОЙКИ - ВЫБОР ЗАСТАВКИ
-// ============================================================
-void loadLockFiles() {
-  fileMgrCount = 0;
-  if (!sdMounted) return;
-  if (!SD_MMC.exists("/lock screen")) return;
+void drawAIChat() {
+    tft.fillScreen(COLOR_BLACK);
+    drawStatusBar();
+    u8g2.setFont(u8g2_font_7x14B_t_cyrillic);
+    u8g2.setForegroundColor(COLOR_CYAN);
+    u8g2.setCursor(10, 35);
+    u8g2.print("ИИ-Ассистент");
+    
+    tft.fillRect(0, 45, 312, 195, COLOR_BLACK);
+    tft.fillRect(312, 45, 4, 195, COLOR_GRAY);
+    
+    u8g2.setFont(u8g2_font_6x13_t_cyrillic);
+    u8g2.setForegroundColor(COLOR_WHITE);
+    drawWrappedText(aiResponse, 10, 60 - (chatScrollOffset * 15), 290, 15);
+}
 
-  File root = SD_MMC.open("/lock screen");
-  if (!root || !root.isDirectory()) {
+void drawDiagnostics() {
+    tft.fillScreen(COLOR_BLACK);
+    drawStatusBar();
+    u8g2.setFont(u8g2_font_7x14B_t_cyrillic);
+    u8g2.setForegroundColor(COLOR_WHITE);
+    u8g2.setCursor(10, 40);
+    u8g2.print("Диагностика");
+    
+    bool up = !digitalRead(BTN_UP);
+    bool mid = !digitalRead(BTN_MID);
+    bool down = !digitalRead(BTN_DOWN);
+    
+    int y = 60;
+    u8g2.setFont(u8g2_font_6x13_t_cyrillic);
+    
+    u8g2.setCursor(10, y); u8g2.print("UP:");
+    tft.fillCircle(40, y - 4, 6, up ? COLOR_GREEN : COLOR_GRAY);
+    
+    u8g2.setCursor(80, y); u8g2.print("MID:");
+    tft.fillCircle(115, y - 4, 6, mid ? COLOR_GREEN : COLOR_GRAY);
+    
+    u8g2.setCursor(150, y); u8g2.print("DOWN:");
+    tft.fillCircle(195, y - 4, 6, down ? COLOR_GREEN : COLOR_GRAY);
+    
+    y += 20;
+    if (sdCardAvailable) {
+        uint64_t cardSize = SD_MMC.cardSize() / (1024 * 1024);
+        uint64_t freeSize = (SD_MMC.totalBytes() - SD_MMC.usedBytes()) / (1024 * 1024);
+        u8g2.setCursor(10, y);
+        u8g2.printf("SD: OK (%llu/%llu MB)", freeSize, cardSize);
+    } else {
+        u8g2.setCursor(10, y); u8g2.print("SD: ERROR");
+    }
+    
+    y += 15;
+    esp_err_t cam_err = esp_camera_init(NULL); // Just to test state roughly, or deinit/init
+    // Better to check if sensor is initialized
+    sensor_t * s = esp_camera_sensor_get();
+    if (s) {
+        u8g2.setCursor(10, y); u8g2.printf("Camera: OK (PID:%d)", s->id.PID);
+    } else {
+        u8g2.setCursor(10, y); u8g2.print("Camera: OFF");
+    }
+    
+    y += 15;
+    u8g2.setCursor(10, y);
+    u8g2.printf("Heap: %d KB", ESP.getFreeHeap() / 1024);
+    
+    y += 15;
+    u8g2.setCursor(10, y);
+    u8g2.printf("PSRAM: %d KB", ESP.getPsramSize() / 1024);
+    
+    y += 15;
+    u8g2.setCursor(10, y);
+    u8g2.printf("Battery: %.2f V (%d%%)", getBatteryVoltage(), getBatteryPercent(getBatteryVoltage()));
+    
+    y += 15;
+    u8g2.setCursor(10, y);
+    u8g2.printf("Wi-Fi RSSI: %d dBm", WiFi.RSSI());
+}
+
+void drawRGBMenu() {
+    tft.fillScreen(COLOR_BLACK);
+    drawStatusBar();
+    u8g2.setFont(u8g2_font_7x14B_t_cyrillic);
+    u8g2.setForegroundColor(COLOR_WHITE);
+    u8g2.setCursor(10, 40);
+    u8g2.print("RGB подсветка");
+    
+    u8g2.setFont(u8g2_font_6x13_t_cyrillic);
+    for (int i = 0; i < 11; i++) {
+        int y = 55 + i * 16;
+        uint16_t bg = (i == rgbIndex) ? 0x2C2C2E : COLOR_CARD_BG;
+        tft.fillRoundRect(10, y, 300, 15, 4, bg);
+        
+        u8g2.setForegroundColor(COLOR_WHITE);
+        u8g2.setCursor(20, y + 12);
+        u8g2.print(rgbModes[i]);
+    }
+}
+
+void drawLockSelector() {
+    tft.fillScreen(COLOR_BLACK);
+    drawStatusBar();
+    
+    lockFiles.clear();
+    File root = SD_MMC.open("/lock screen");
+    if (root && root.isDirectory()) {
+        File file = root.openNextFile();
+        while(file) {
+            String name = file.name();
+            if (name.endsWith(".jpg") || name.endsWith(".mjpeg")) {
+                lockFiles.push_back(String(file.path()));
+            }
+            file = root.openNextFile();
+        }
+    }
     if (root) root.close();
-    return;
-  }
-
-  while (File f = root.openNextFile()) {
-    if (fileMgrCount >= 64) { f.close(); break; }
-    String name = f.name();
-    if (name.endsWith(".jpg") || name.endsWith(".JPG") ||
-        name.endsWith(".mjpeg") || name.endsWith(".MJPEG")) {
-      fileMgrList[fileMgrCount] = "/lock screen/" + name.substring(name.lastIndexOf('/') + 1);
-      fileMgrCount++;
+    
+    u8g2.setFont(u8g2_font_7x14B_t_cyrillic);
+    u8g2.setForegroundColor(COLOR_WHITE);
+    u8g2.setCursor(10, 40);
+    u8g2.print("Стиль блокировки");
+    
+    u8g2.setFont(u8g2_font_6x13_t_cyrillic);
+    int maxShow = 5;
+    int startIdx = 0;
+    if (lockFileIndex >= maxShow) startIdx = lockFileIndex - maxShow + 1;
+    
+    for (int i = 0; i < lockFiles.size() && i < maxShow; i++) {
+        int idx = startIdx + i;
+        if (idx >= lockFiles.size()) break;
+        int y = 60 + i * 30;
+        uint16_t bg = (idx == lockFileIndex) ? 0x2C2C2E : COLOR_CARD_BG;
+        tft.fillRoundRect(10, y, 300, 26, 8, bg);
+        
+        tft.fillRoundRect(15, y + 5, 16, 16, 4, COLOR_YELLOW);
+        
+        u8g2.setForegroundColor(COLOR_WHITE);
+        u8g2.setCursor(40, y + 18);
+        String fname = lockFiles[idx];
+        fname = fname.substring(fname.lastIndexOf('/') + 1);
+        u8g2.print(fname);
     }
-    f.close();
-  }
-  root.close();
+    
+    if (lockFiles.empty()) {
+        u8g2.setCursor(20, 100);
+        u8g2.print("Папка /lock screen пуста");
+    }
 }
 
-void drawLockStyleScreen() {
-  tft.fillScreen(COLOR_BG_BLACK);
-  drawStatusBar();
+void setupAP() {
+    tft.fillScreen(COLOR_BLACK);
+    drawStatusBar();
+    u8g2.setFont(u8g2_font_7x14B_t_cyrillic);
+    u8g2.setForegroundColor(COLOR_WHITE);
+    u8g2.setCursor(10, 60);
+    u8g2.print("Точка доступа:");
+    u8g2.setCursor(10, 80);
+    u8g2.print("ESP32-AI-Setup");
+    u8g2.setCursor(10, 100);
+    u8g2.print("Пароль: 12345678");
+    u8g2.setCursor(10, 120);
+    u8g2.print("IP: 192.168.4.1");
 
-  u8g2_display.setFont(u8g2_font_10x20_t_cyrillic);
-  u8g2_display.setForegroundColor(ST77XX_WHITE);
-  u8g2_display.setCursor(10, STATUS_BAR_H + 25);
-  u8g2_display.print("Стиль блокировки");
-
-  if (fileMgrCount == 0) {
-    u8g2_display.setFont(u8g2_font_6x13_t_cyrillic);
-    u8g2_display.setForegroundColor(ST77XX_LIGHTGREY);
-    u8g2_display.setCursor(20, 120);
-    u8g2_display.print("Папка /lock screen");
-    u8g2_display.setCursor(20, 140);
-    u8g2_display.print("пуста или SD недоступна");
-    return;
-  }
-
-  int visible = 8;
-  int startY = STATUS_BAR_H + 42;
-  u8g2_display.setFont(u8g2_font_6x13_t_cyrillic);
-
-  int offset = max(0, fileMgrSelection - visible + 1);
-  for (int i = 0; i < visible && (offset + i) < fileMgrCount; i++) {
-    int idx = offset + i;
-    int y = startY + i * 20;
-    if (idx == fileMgrSelection) {
-      tft.fillRect(0, y, SCREEN_WIDTH, 18, tft_color565_static(40, 40, 44));
-    }
-    tft.fillRoundRect(8, y + 2, 12, 12, 2, tft_color565_static(245, 184, 0));
-    u8g2_display.setForegroundColor(ST77XX_WHITE);
-    u8g2_display.setCursor(26, y + 13);
-    String name = fileMgrList[idx];
-    name = name.substring(name.lastIndexOf('/') + 1);
-    u8g2_display.print(name);
-    u8g2_display.setCursor(SCREEN_WIDTH - 12, y + 13);
-    u8g2_display.print(">");
-  }
+    WiFi.softAP("ESP32-AI-Setup", "12345678");
+    
+    server.on("/", []() {
+        String html = "<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'><style>"
+                      "body{background:#000;color:#fff;font-family:sans-serif;padding:20px;}"
+                      "input{width:90%;padding:10px;margin:5px 0;background:#222;color:#fff;border:1px solid #444;border-radius:8px;}"
+                      "input[type=submit]{background:#007AFF;border:none;cursor:pointer;}"
+                      "</style></head><body>"
+                      "<h2>Настройки ESP32</h2>"
+                      "<form action='/save' method='POST'>"
+                      "SSID Wi-Fi:<br><input name='ssid' value='" + prefs.getString("ssid", "") + "'><br>"
+                      "Пароль Wi-Fi:<br><input name='pass' type='password' value='" + prefs.getString("pass", "") + "'><br>"
+                      "URL API:<br><input name='apiurl' value='" + prefs.getString("apiurl", "https://openrouter.ai/api/v1/chat/completions") + "'><br>"
+                      "API-ключ:<br><input name='apikey' value='" + prefs.getString("apikey", "") + "'><br>"
+                      "Модель:<br><input name='model' value='" + prefs.getString("model", "google/gemma-4-31b-it:free") + "'><br><br>"
+                      "<input type='submit' value='Сохранить и Перезагрузить'>"
+                      "</form></body></html>";
+        server.send(200, "text/html", html);
+    });
+    
+    server.on("/save", HTTP_POST, []() {
+        if (server.hasArg("ssid") && server.arg("ssid") != "") prefs.putString("ssid", server.arg("ssid").c_str());
+        if (server.hasArg("pass") && server.arg("pass") != "") prefs.putString("pass", server.arg("pass").c_str());
+        if (server.hasArg("apiurl") && server.arg("apiurl") != "") prefs.putString("apiurl", server.arg("apiurl").c_str());
+        if (server.hasArg("apikey") && server.arg("apikey") != "") prefs.putString("apikey", server.arg("apikey").c_str());
+        if (server.hasArg("model") && server.arg("model") != "") prefs.putString("model", server.arg("model").c_str());
+        server.send(200, "text/html", "<meta http-equiv='refresh' content='2;url=/'>Сохранено! Перезагрузка...");
+        delay(1000);
+        ESP.restart();
+    });
+    server.begin();
 }
 
-// ============================================================
-// НАСТРОЙКИ - О СИСТЕМЕ
-// ============================================================
-void drawAboutScreen() {
-  tft.fillScreen(COLOR_BG_BLACK);
-  drawStatusBar();
-
-  u8g2_display.setFont(u8g2_font_10x20_t_cyrillic);
-  u8g2_display.setForegroundColor(ST77XX_WHITE);
-  u8g2_display.setCursor(10, STATUS_BAR_H + 25);
-  u8g2_display.print("О системе");
-
-  u8g2_display.setFont(u8g2_font_6x13_t_cyrillic);
-  int y = STATUS_BAR_H + 50;
-  int spacing = 18;
-
-  u8g2_display.setCursor(10, y);
-  u8g2_display.print("Прошивка: v1.0 HyperOS");
-
-  y += spacing;
-  u8g2_display.setCursor(10, y);
-  u8g2_display.print("IP: " + String(WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : "---"));
-
-  y += spacing;
-  u8g2_display.setCursor(10, y);
-  uint32_t freeHeap = ESP.getFreeHeap();
-  u8g2_display.print("Своб. память: " + String(freeHeap / 1024) + " КБ");
-
-  y += spacing;
-  u8g2_display.setCursor(10, y);
-  u8g2_display.print("SD: " + String(sdMounted ? "OK" : "нет карты"));
-
-  if (sdMounted) {
-    y += spacing;
-    uint64_t cardSize = SD_MMC.cardSize() / (1024 * 1024);
-    u8g2_display.setCursor(10, y);
-    u8g2_display.print("SD размер: " + String(cardSize) + " МБ");
-  }
-
-  y += spacing;
-  u8g2_display.setCursor(10, y);
-  u8g2_display.print("Wi-Fi: " + String(WiFi.status() == WL_CONNECTED ? "подключен" : "отключен"));
-
-  y += spacing;
-  u8g2_display.setCursor(10, y);
-  int pct = readBatteryPercent();
-  u8g2_display.print("Батарея: " + String(pct) + "%");
+void handleUpShortPress() {
+    if (currentState == STATE_MAIN) { menuIndex = (menuIndex - 1 + 3) % 3; drawMainScreen(); }
+    else if (currentState == STATE_SETTINGS) { settingsIndex = (settingsIndex - 1 + 5) % 5; drawSettingsScreen(); }
+    else if (currentState == STATE_AI_CHAT) { chatScrollOffset++; drawAIChat(); }
+    else if (currentState == STATE_RGB_MENU) { rgbIndex = (rgbIndex - 1 + 11) % 11; drawRGBMenu(); }
+    else if (currentState == STATE_LOCK_SELECTOR) { if (lockFiles.size() > 0) { lockFileIndex = (lockFileIndex - 1 + lockFiles.size()) % lockFiles.size(); drawLockSelector(); } }
 }
 
-// ============================================================
-// ПЕРЕКЛЮЧЕНИЕ СОСТОЯНИЙ
-// ============================================================
-void switchState(AppState newState) {
-  // При выходе из камеры - выключаем её
-  if (currentState == STATE_CAMERA && newState != STATE_CAMERA) {
-    if (cameraOn) {
-      esp_camera_deinit();
-      cameraOn = false;
-    }
-  }
-
-  currentState = newState;
-
-  switch (newState) {
-    case STATE_LOCKSCREEN:
-      drawLockscreen();
-      break;
-    case STATE_HOMESCREEN:
-      drawHomescreen();
-      break;
-    case STATE_CAMERA:
-      if (!cameraOn) {
-        if (initCamera() != ESP_OK) {
-          switchState(STATE_HOMESCREEN);
-          return;
+void handleUpHoldPress() {
+    if (currentState == STATE_CAMERA || currentState == STATE_AI_CHAT || currentState == STATE_SETTINGS) {
+        if (currentState == STATE_CAMERA) { esp_camera_deinit(); }
+        currentState = STATE_MAIN;
+        drawMainScreen();
+    } else if (currentState == STATE_AP_SETUP || currentState == STATE_LOCK_SELECTOR || currentState == STATE_RGB_MENU || currentState == STATE_DIAG) {
+        if (currentState == STATE_AP_SETUP) {
+            WiFi.softAPdisconnect(true);
+            server.stop();
         }
-      }
-      tft.fillScreen(COLOR_BG_BLACK);
-      break;
-        case STATE_CHAT: {
-      if (currentChatAnswer.length() == 0) {
-        currentChatAnswer = loadAnswerFromSD(archiveIndex > 0 ? archiveIndex : 1);
-      }
-      int lines = countChatLines(currentChatAnswer);
-      totalPages = max(1, (lines + 17) / 18);
-      if (currentPage >= totalPages) currentPage = totalPages - 1;
-      drawChatScreen();
-      break;
+        currentState = STATE_SETTINGS;
+        drawSettingsScreen();
     }
-
-    case STATE_SETTINGS:
-      drawSettingsScreen();
-      break;
-    case STATE_SETTINGS_WIFI:
-      startAPMode();
-      drawAPModeScreen();
-      break;
-    case STATE_SETTINGS_RGB:
-      settingsSelection = rgbMode;
-      drawRgbScreen();
-      break;
-    case STATE_SETTINGS_LOCKSTYLE:
-      loadLockFiles();
-      fileMgrSelection = 0;
-      drawLockStyleScreen();
-      break;
-    case STATE_SETTINGS_ABOUT:
-      drawAboutScreen();
-      break;
-  }
 }
 
-// ============================================================
-// ОБРАБОТКА КНОПОК
-// ИСПРАВЛЕНО: добавлены обработчики удержания upHeld
-// ============================================================
+void handleMidShortPress() {
+    if (currentState == STATE_LOCK) { currentState = STATE_MAIN; drawMainScreen(); }
+    else if (currentState == STATE_MAIN) {
+        if (menuIndex == 0) { currentState = STATE_CAMERA; initCamera(FRAMESIZE_QVGA); }
+        else if (menuIndex == 1) { currentState = STATE_AI_CHAT; aiResponse = "Сделайте фото в Камере"; drawAIChat(); }
+        else if (menuIndex == 2) { currentState = STATE_SETTINGS; drawSettingsScreen(); }
+    } else if (currentState == STATE_CAMERA) {
+        esp_camera_deinit();
+        if (initCamera(FRAMESIZE_SVGA)) {
+            delay(200);
+            camera_fb_t * fb = esp_camera_fb_get();
+            if (fb) {
+                char path[64];
+                sprintf(path, "/history/photo_%d.jpg", photoCounter++);
+                File f = SD_MMC.open(path, FILE_WRITE);
+                if(f) { f.write(fb->buf, fb->len); f.close(); }
+                esp_camera_fb_return(fb);
+                
+                esp_camera_deinit(); 
+                currentState = STATE_AI_CHAT;
+                aiResponse = "Обработка...";
+                drawAIChat();
+                sendPhotoToAI(path);
+            } else {
+                esp_camera_deinit();
+                currentState = STATE_MAIN;
+                drawMainScreen();
+            }
+        } else {
+            currentState = STATE_MAIN;
+            drawMainScreen();
+        }
+    } else if (currentState == STATE_SETTINGS) {
+        if (settingsIndex == 0) { currentState = STATE_AP_SETUP; setupAP(); }
+        else if (settingsIndex == 1) { currentState = STATE_LOCK_SELECTOR; lockFileIndex = 0; drawLockSelector(); }
+        else if (settingsIndex == 2) { currentState = STATE_RGB_MENU; rgbIndex = activeRgbIndex; drawRGBMenu(); }
+        else if (settingsIndex == 3) { ecoMode = !ecoMode; prefs.putBool("eco", ecoMode); drawSettingsScreen(); }
+        else if (settingsIndex == 4) { currentState = STATE_DIAG; diagStartTime = millis(); lastDiagUpdate = 0; drawDiagnostics(); }
+    } else if (currentState == STATE_RGB_MENU) {
+        activeRgbIndex = rgbIndex;
+        prefs.putInt("rgbMode", activeRgbIndex);
+    } else if (currentState == STATE_LOCK_SELECTOR) {
+        if (lockFiles.size() > 0 && lockFileIndex < lockFiles.size()) {
+            strcpy(lockScreenFile, lockFiles[lockFileIndex].c_str());
+            prefs.putString("lockscreen", lockScreenFile);
+            lockScreenIsMjpeg = String(lockScreenFile).endsWith(".mjpeg");
+            currentState = STATE_SETTINGS;
+            drawSettingsScreen();
+        }
+    }
+}
+
+void handleDownShortPress() {
+    if (currentState == STATE_MAIN) { menuIndex = (menuIndex + 1) % 3; drawMainScreen(); }
+    else if (currentState == STATE_SETTINGS) { settingsIndex = (settingsIndex + 1) % 5; drawSettingsScreen(); }
+    else if (currentState == STATE_AI_CHAT) { if(chatScrollOffset > 0) chatScrollOffset--; drawAIChat(); }
+    else if (currentState == STATE_RGB_MENU) { rgbIndex = (rgbIndex + 1) % 11; drawRGBMenu(); }
+    else if (currentState == STATE_LOCK_SELECTOR) { if (lockFiles.size() > 0) { lockFileIndex = (lockFileIndex + 1) % lockFiles.size(); drawLockSelector(); } }
+}
+
 void handleButtons() {
-  static unsigned long lastUp = 0, lastMid = 0, lastDown = 0;
-  static unsigned long upPressTime = 0, downPressTime = 0;
-  static bool upHeld = false, downHeld = false;
+    bool up = !digitalRead(BTN_UP);
+    bool mid = !digitalRead(BTN_MID);
+    bool down = !digitalRead(BTN_DOWN);
 
-  bool upNow = digitalRead(BTN_UP) == LOW;
-  bool midNow = digitalRead(BTN_MID) == LOW;
-  bool downNow = digitalRead(BTN_DOWN) == LOW;
-  unsigned long now = millis();
-
-  // Удержание кнопок
-  if (upNow) {
-    if (upPressTime == 0) upPressTime = now;
-    if (!upHeld && now - upPressTime > 800) {
-      upHeld = true;
-      
-      // ИСПРАВЛЕНО: добавлены обработчики удержания для настроек
-      if (currentState == STATE_CAMERA) {
-        switchState(STATE_HOMESCREEN);
-        return;
-      } else if (currentState == STATE_CHAT) {
-        switchState(STATE_HOMESCREEN);
-        return;
-      } else if (currentState == STATE_SETTINGS) {
-        switchState(STATE_HOMESCREEN);
-        return;
-      } else if (currentState == STATE_SETTINGS_WIFI) {
-        apModeActive = false;
-        switchState(STATE_SETTINGS);
-        return;
-      } else if (currentState == STATE_SETTINGS_RGB) {
-        switchState(STATE_SETTINGS);
-        return;
-      } else if (currentState == STATE_SETTINGS_LOCKSTYLE) {
-        switchState(STATE_SETTINGS);
-        return;
-      } else if (currentState == STATE_SETTINGS_ABOUT) {
-        switchState(STATE_SETTINGS);
-        return;
-      }
+    if (up && !btnUpState) {
+        btnUpState = true;
+        btnUpPressTime = millis();
+        btnUpHoldHandled = false;
+    } else if (!up && btnUpState) {
+        btnUpState = false;
+        if (!btnUpHoldHandled && (millis() - btnUpPressTime < 300)) {
+            handleUpShortPress();
+        }
+    } else if (up && btnUpState && !btnUpHoldHandled) {
+        if (millis() - btnUpPressTime > 700) {
+            handleUpHoldPress();
+            btnUpHoldHandled = true;
+        }
     }
-  } else {
-    upPressTime = 0;
-    upHeld = false;
-  }
 
-  if (downNow) {
-    if (downPressTime == 0) downPressTime = now;
-  } else {
-    downPressTime = 0;
-  }
-
-  // Клик ВВЕРХ
-  if (upNow && now - lastUp > 250) {
-    lastUp = now;
-    switch (currentState) {
-      case STATE_HOMESCREEN:
-        homeSelection = (homeSelection - 1 + ICONS_COUNT) % ICONS_COUNT;
-        drawHomescreen();
-        break;
-      case STATE_SETTINGS:
-        settingsSelection = (settingsSelection - 1 + 5) % 5;
-        drawSettingsScreen();
-        break;
-      case STATE_SETTINGS_RGB:
-        settingsSelection = (settingsSelection - 1 + 11) % 11;
-        setRgbColor(settingsSelection);
-        drawRgbScreen();
-        break;
-      case STATE_SETTINGS_LOCKSTYLE:
-        if (fileMgrCount > 0) {
-          fileMgrSelection = (fileMgrSelection - 1 + fileMgrCount) % fileMgrCount;
-          drawLockStyleScreen();
+    if (mid && !btnMidState) {
+        btnMidState = true;
+        btnMidPressTime = millis();
+    } else if (!mid && btnMidState) {
+        btnMidState = false;
+        if (millis() - btnMidPressTime < 300) {
+            handleMidShortPress();
         }
-        break;
-      case STATE_CHAT:
-        if (currentPage > 0) {
-          currentPage--;
-          drawChatScreen();
-        }
-        break;
     }
-  }
 
-  // Клик ВНИЗ
-  if (downNow && now - lastDown > 250) {
-    lastDown = now;
-    switch (currentState) {
-      case STATE_HOMESCREEN:
-        homeSelection = (homeSelection + 1) % ICONS_COUNT;
-        drawHomescreen();
-        break;
-      case STATE_SETTINGS:
-        settingsSelection = (settingsSelection + 1) % 5;
-        drawSettingsScreen();
-        break;
-      case STATE_SETTINGS_RGB:
-        settingsSelection = (settingsSelection + 1) % 11;
-        setRgbColor(settingsSelection);
-        drawRgbScreen();
-        break;
-      case STATE_SETTINGS_LOCKSTYLE:
-        if (fileMgrCount > 0) {
-          fileMgrSelection = (fileMgrSelection + 1) % fileMgrCount;
-          drawLockStyleScreen();
+    if (down && !btnDownState) {
+        btnDownState = true;
+        btnDownPressTime = millis();
+    } else if (!down && btnDownState) {
+        btnDownState = false;
+        if (millis() - btnDownPressTime < 300) {
+            handleDownShortPress();
         }
-        break;
-      case STATE_CHAT:
-        if (currentPage < totalPages - 1) {
-          currentPage++;
-          drawChatScreen();
-        }
-        break;
     }
-  }
-
-  // Клик СРЕДНЯЯ
-  if (midNow && now - lastMid > 250) {
-    lastMid = now;
-    switch (currentState) {
-      case STATE_LOCKSCREEN:
-        switchState(STATE_HOMESCREEN);
-        break;
-      case STATE_HOMESCREEN:
-        if (homeSelection == 0) switchState(STATE_CAMERA);
-        else if (homeSelection == 1) switchState(STATE_CHAT);
-        else if (homeSelection == 2) switchState(STATE_SETTINGS);
-        break;
-      case STATE_CAMERA:
-        takePhotoAndSwitchToChat();
-        break;
-      case STATE_CHAT:
-        switchState(STATE_HOMESCREEN);
-        break;
-      case STATE_SETTINGS:
-        if (settingsSelection == 0) switchState(STATE_SETTINGS_WIFI);
-        else if (settingsSelection == 1) switchState(STATE_SETTINGS_RGB);
-        else if (settingsSelection == 2) switchState(STATE_SETTINGS_LOCKSTYLE);
-        else if (settingsSelection == 3) {
-          ecoMode = !ecoMode;
-          prefs.begin("ai_config", false);
-          prefs.putBool("eco", ecoMode);
-          prefs.end();
-          WiFi.setTxPower(ecoMode ? WIFI_POWER_11dBm : WIFI_POWER_17dBm);
-          drawSettingsScreen();
-        }
-        else if (settingsSelection == 4) switchState(STATE_SETTINGS_ABOUT);
-        break;
-      case STATE_SETTINGS_RGB:
-        // Выбор уже применён, возврат
-        switchState(STATE_SETTINGS);
-        break;
-      case STATE_SETTINGS_LOCKSTYLE:
-        if (fileMgrCount > 0) {
-          lockScreenPath = fileMgrList[fileMgrSelection];
-          prefs.begin("ai_config", false);
-          prefs.putString("lockpath", lockScreenPath);
-          prefs.end();
-          switchState(STATE_SETTINGS);
-        }
-        break;
-      case STATE_SETTINGS_ABOUT:
-        switchState(STATE_SETTINGS);
-        break;
-      case STATE_AP_MODE:
-        switchState(STATE_LOCKSCREEN);
-        apModeActive = false;
-        break;
-    }
-  }
 }
 
-// ============================================================
-// CALLBACK ДЛЯ TJPG_DECODER
-// ============================================================
-bool tft_output(int16_t x, int16_t y, uint16_t w, uint16_t h, uint16_t* bitmap) {
-  if (x >= tft.width() || y >= tft.height()) return true;
-  tft.drawRGBBitmap(x, y, bitmap, w, h);
-  return true;
+void sendPhotoToAI(const char* path) {
+    if (!wifiConnected) { aiResponse = "Нет соединения с Wi-Fi"; drawAIChat(); return; }
+    
+    File f = SD_MMC.open(path);
+    if(!f) { aiResponse = "Ошибка чтения фото"; drawAIChat(); return; }
+    
+    size_t size = f.size();
+    uint8_t* buffer = (uint8_t*)ps_malloc(size);
+    if (!buffer) { f.close(); aiResponse = "Ошибка памяти"; drawAIChat(); return; }
+    f.read(buffer, size);
+    f.close();
+    
+    size_t out_len = 0;
+    mbedtls_base64_encode(NULL, 0, &out_len, buffer, size);
+    uint8_t* encoded = (uint8_t*)ps_malloc(out_len);
+    if (!encoded) { free(buffer); aiResponse = "Ошибка памяти"; drawAIChat(); return; }
+    mbedtls_base64_encode(encoded, out_len, &out_len, buffer, size);
+    free(buffer);
+    
+    String b64 = "data:image/jpeg;base64," + String((char*)encoded);
+    free(encoded);
+    
+    WiFiClientSecure client;
+    client.setInsecure();
+    HTTPClient http;
+    
+    http.begin(client, apiUrl);
+    http.addHeader("Content-Type", "application/json");
+    http.addHeader("Authorization", "Bearer " + apiKey);
+    
+    String payload;
+    payload.reserve(b64.length() + 512);
+    payload += "{\"model\":\"" + model + "\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Реши задачу с фото кратко и по шагам на русском языке.\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"" + b64 + "\"}}]}]}";
+    
+    int httpCode = http.POST(payload);
+    if (httpCode == HTTP_CODE_OK || httpCode == 200) {
+        String response = http.getString();
+        DynamicJsonDocument doc(8192); 
+        DeserializationError error = deserializeJson(doc, response);
+        if (!error) {
+            aiResponse = doc["choices"][0]["message"]["content"].as<String>();
+            
+            File logFile = SD_MMC.open("/history/response.txt", FILE_APPEND);
+            if(logFile) {
+                logFile.println("---");
+                logFile.println(aiResponse);
+                logFile.close();
+            }
+        } else {
+            aiResponse = "Ошибка парсинга JSON";
+        }
+    } else {
+        aiResponse = "Ошибка API: " + String(httpCode);
+    }
+    http.end();
+    drawAIChat();
 }
 
-// ============================================================
-// SETUP
-// ============================================================
+void applyRGBMode(int mode) {
+    uint32_t t = millis();
+    switch (mode) {
+        case 0: neopixelWrite(RGB_PIN, 0, 0, 0); break;
+        case 1: neopixelWrite(RGB_PIN, 255, 255, 255); break;
+        case 2: neopixelWrite(RGB_PIN, 255, 0, 0); break;
+        case 3: neopixelWrite(RGB_PIN, 0, 255, 0); break;
+        case 4: neopixelWrite(RGB_PIN, 0, 0, 255); break;
+        case 5: neopixelWrite(RGB_PIN, 255, 255, 0); break;
+        case 6: neopixelWrite(RGB_PIN, 255, 0, 255); break;
+        case 7: neopixelWrite(RGB_PIN, 0, 255, 255); break;
+        case 8: { // Rainbow
+            float r = sin(0.002 * t + 0) * 127 + 128;
+            float g = sin(0.002 * t + 2.094) * 127 + 128; 
+            float b = sin(0.002 * t + 4.188) * 127 + 128; 
+            neopixelWrite(RGB_PIN, (uint8_t)r, (uint8_t)g, (uint8_t)b);
+            break;
+        }
+                case 9: { // Полицейский стробоскоп (красно-синие вспышки)
+            uint32_t phase = t % 1000; // Полный цикл 1 секунда (1000 мс)
+            bool flash = ((phase % 125) < 60); // 4 быстрых импульса за каждые 500 мс
+            if (phase < 500) {
+                neopixelWrite(RGB_PIN, flash ? 255 : 0, 0, 0); // Серия красных вспышек
+            } else {
+                neopixelWrite(RGB_PIN, 0, 0, flash ? 255 : 0); // Серия синих вспышек
+            }
+            break;
+        }
+        case 10: { // Breathing
+            float breath = abs(sin(0.003 * t) * 255);
+            neopixelWrite(RGB_PIN, (uint8_t)breath, (uint8_t)breath, (uint8_t)breath);
+            break;
+        }
+    }
+}
+
 void setup() {
-  Serial.begin(115200);
-  delay(200);
+    Serial.begin(115200);
+    esp_brownout_disable();
 
-  // Отключение brownout-детектора
-  esp_brownout_disable();
+    pinMode(BTN_GND, OUTPUT); digitalWrite(BTN_GND, LOW);
+    pinMode(BTN_UP, INPUT_PULLUP);
+    pinMode(BTN_MID, INPUT_PULLUP);
+    pinMode(BTN_DOWN, INPUT_PULLUP);
 
-  // Пины кнопок
-  pinMode(BTN_GND, OUTPUT);
-  digitalWrite(BTN_GND, LOW);
-  pinMode(BTN_UP, INPUT_PULLUP);
-  pinMode(BTN_MID, INPUT_PULLUP);
-  pinMode(BTN_DOWN, INPUT_PULLUP);
-  pinMode(BAT_ADC_PIN, INPUT);
-  analogReadResolution(12);
+    hspi.begin(46, -1, 45, 21);
+    tft.init(240, 320);
+    tft.invertDisplay(true);
+    tft.setRotation(1);
+    tft.fillScreen(COLOR_BLACK);
 
-  // Дисплей
-  hspi.begin(TFT_SCLK, -1, TFT_MOSI, TFT_CS);
-  tft.init(240, 320);
-  tft.setRotation(1);
-  tft.fillScreen(COLOR_BG_BLACK);
+    TJpgDec.setSwapBytes(true);
+    TJpgDec.setCallback(tft_output);
 
-  u8g2_display.begin(tft);
+    u8g2.begin(tft);
+    
+    prefs.begin("my-app", false);
+    ssid = prefs.getString("ssid", "");
+    pass = prefs.getString("pass", "");
+    apiUrl = prefs.getString("apiurl", "https://openrouter.ai/api/v1/chat/completions");
+    apiKey = prefs.getString("apikey", "");
+    model = prefs.getString("model", "google/gemma-4-31b-it:free");
+    ecoMode = prefs.getBool("eco", false);
+    activeRgbIndex = prefs.getInt("rgbMode", 0);
+    
+    String savedLock = prefs.getString("lockscreen", "");
+    if (savedLock != "") strcpy(lockScreenFile, savedLock.c_str());
 
-  // Декодер JPEG
-  TJpgDec.setJpgScale(1);
-  TJpgDec.setSwapBytes(true);
-  TJpgDec.setCallback(tft_output);
+    sdCardAvailable = initSD();
+    if (!sdCardAvailable) {
+        u8g2.setFont(u8g2_font_6x13_t_cyrillic);
+        u8g2.setForegroundColor(COLOR_RED);
+        u8g2.setCursor(10, 120);
+        u8g2.print("SD Card Error");
+    }
 
-  u8g2_display.setFont(u8g2_font_10x20_t_cyrillic);
-  u8g2_display.setForegroundColor(ST77XX_CYAN);
-  u8g2_display.setCursor(40, 110);
-  u8g2_display.print("Загрузка...");
+    if (ssid != "") {
+        WiFi.setSleep(false);
+        WiFi.setTxPower(ecoMode ? WIFI_POWER_11dBm : WIFI_POWER_15dBm);
+        WiFi.begin(ssid.c_str(), pass.c_str());
+        
+        unsigned long startWifi = millis();
+        while (WiFi.status() != WL_CONNECTED && millis() - startWifi < 15000) {
+            delay(500);
+        }
+        wifiConnected = (WiFi.status() == WL_CONNECTED);
+    }
 
-  // SD
-  sdMounted = initSD();
-  Serial.print("SD: "); Serial.println(sdMounted ? "OK" : "FAIL");
+    if (wifiConnected) {
+        configTime(3 * 3600, 0, "pool.ntp.org");
+    }
 
-  // Загрузка настроек
-  prefs.begin("ai_config", false);
-  wifiSSID = prefs.getString("ssid", "");
-  wifiPass = prefs.getString("pass", "");
-  apiUrl = prefs.getString("url", "");
-  apiKey = prefs.getString("key", "");
-  apiModel = prefs.getString("model", "gpt-4o-mini");
-  lockScreenPath = prefs.getString("lockpath", "");
-  ecoMode = prefs.getBool("eco", false);
-  prefs.end();
-
-  // Wi-Fi
-  delay(1000);
-  wifiConnected = connectWiFi();
-  Serial.print("Wi-Fi: "); Serial.println(wifiConnected ? "OK" : "FAIL");
-
-  if (wifiConnected) {
-    syncTime();
-  }
-
-  // Мощность Wi-Fi по умолчанию
-  WiFi.setTxPower(ecoMode ? WIFI_POWER_11dBm : WIFI_POWER_17dBm);
-
-  // НЕ блокируем интерфейс, если Wi-Fi нет
-  // Сразу показываем экран блокировки
-  switchState(STATE_LOCKSCREEN);
+    drawLockScreen();
 }
 
-// ============================================================
-// LOOP
-// ============================================================
 void loop() {
-  // Режим точки доступа
-  if (apModeActive) {
-    dnsServer.processNextRequest();
-    server.handleClient();
+    applyRGBMode(activeRgbIndex);
+
+    if (currentState == STATE_LOCK && lockScreenIsMjpeg && strlen(lockScreenFile) > 0) {
+        File mjpegFile = SD_MMC.open(lockScreenFile);
+        if (mjpegFile) {
+            while (currentState == STATE_LOCK) {
+                mjpegFile.seek(0);
+                while (currentState == STATE_LOCK) {
+                    while (mjpegFile.available()) {
+                        if (mjpegFile.read() == 0xFF && mjpegFile.peek() == 0xD8) break;
+                    }
+                    if (!mjpegFile.available()) break;
+                    
+                    size_t capacity = 65536;
+                    uint8_t* buf = (uint8_t*)ps_malloc(capacity);
+                    size_t len = 2;
+                    buf[0] = 0xFF; buf[1] = 0xD8;
+                    
+                    while (mjpegFile.available()) {
+                        if (len >= capacity - 2) {
+                            capacity += 32768;
+                            buf = (uint8_t*)ps_realloc(buf, capacity);
+                        }
+                        uint8_t b = mjpegFile.read();
+                        buf[len++] = b;
+                        if (b == 0xD9 && buf[len-2] == 0xFF) break;
+                    }
+                    if (len > 2) {
+                        TJpgDec.drawJpg(0, 0, buf, len);
+                    }
+                    free(buf);
+                    
+                    handleButtons();
+                    if (currentState != STATE_LOCK) break;
+                }
+            }
+            mjpegFile.close();
+        }
+    }
+
+    if (currentState == STATE_CAMERA) {
+        camera_fb_t * fb = esp_camera_fb_get();
+        if (fb) {
+            if (fb->format == PIXFORMAT_JPEG) {
+                TJpgDec.drawJpg(0, 0, fb->buf, fb->len);
+            }
+            esp_camera_fb_return(fb);
+            
+            tft.drawRect(140, 100, 40, 40, COLOR_GREEN);
+            tft.drawFastHLine(150, 120, 20, COLOR_GREEN);
+            tft.drawFastVLine(160, 110, 20, COLOR_GREEN);
+            
+            tft.fillRect(0, 220, 320, 20, COLOR_BLACK); 
+            u8g2.setFont(u8g2_font_6x13_t_cyrillic);
+            u8g2.setForegroundColor(COLOR_WHITE);
+            u8g2.setCursor(10, 235);
+            u8g2.print("Ср:Фото | Удерж.Вверх:Назад");
+        }
+    }
+    
+    if (currentState == STATE_DIAG) {
+        bool up = !digitalRead(BTN_UP);
+        bool mid = !digitalRead(BTN_MID);
+        bool down = !digitalRead(BTN_DOWN);
+        
+        if (millis() - lastDiagUpdate > 300 || up != lastBtnUpStateDiag || mid != lastBtnMidStateDiag || down != lastBtnDownStateDiag) {
+            lastDiagUpdate = millis();
+            lastBtnUpStateDiag = up;
+            lastBtnMidStateDiag = mid;
+            lastBtnDownStateDiag = down;
+            drawDiagnostics();
+        }
+    }
+
+    if (currentState == STATE_AP_SETUP) {
+        server.handleClient();
+    }
+
     handleButtons();
-    delay(5);
-    return;
-  }
-
-  // Обработка кнопок
-  handleButtons();
-
-  // Анимация RGB
-  updateRgbAnimation();
-
-  // Логика состояний
-  switch (currentState) {
-    case STATE_LOCKSCREEN:
-      updateLockAnimation();
-      break;
-    case STATE_CAMERA:
-      updateCameraFrame();
-      break;
-  }
-
-  // Повторная синхронизация времени раз в 10 минут
-  if (WiFi.status() == WL_CONNECTED && millis() - lastNtpSync > 600000) {
-    syncTime();
-  }
-
-  delay(5);
+    delay(10);
 }
