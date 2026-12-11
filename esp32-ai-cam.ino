@@ -17,6 +17,7 @@
 #include <Adafruit_GFX.h>
 #include <Adafruit_ST7789.h>
 #include <TJpg_Decoder.h>
+#include <U8g2_for_Adafruit_GFX.h>
 #define u8g2_font_7x14B_t_cyrillic u8g2_font_8x13B_t_cyrillic
 #include <WebServer.h>
 #include <time.h>
