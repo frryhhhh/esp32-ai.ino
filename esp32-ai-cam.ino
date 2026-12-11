@@ -1,180 +1,480 @@
 /*
- * Professional ESP32-S3 CAM Premium Dark UI Sketch
- * Hardware: ESP32-S3-WROOM-1 N16R8, ST7789 320x240, OV2640, SD MMC, 3 Buttons
- * Style: iOS / HyperOS Dark Mode (#000000 deep black, #1C1C1E cards)
+ * ESP32-S3-WROOM-1 N16R8 CAM — AI Camera Device v2
+ * Display: ST7789 320x240 (HSPI 40MHz)
+ * Camera: OV2640
+ * Storage: LittleFS (internal flash)
+ * Memory: 8MB OPI PSRAM for snapshots & AI responses
  */
 
 #include <Arduino.h>
-#include <WiFi.h>
-#include <HTTPClient.h>
-#include <WiFiClientSecure.h>
-#include <ArduinoJson.h>
-#include <Preferences.h>
-#include <SD_MMC.h>
-#include <esp_camera.h>
-#include <esp_private/brownout.h>
 #include <SPI.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_ST7789.h>
-#include <TJpg_Decoder.h>
 #include <U8g2_for_Adafruit_GFX.h>
-#define u8g2_font_7x14B_t_cyrillic u8g2_font_8x13_t_cyrillic
+#include <TJpg_Decoder.h>
+#include <LittleFS.h>
+#include <WiFi.h>
 #include <WebServer.h>
+#include <HTTPClient.h>
+#include <WiFiClientSecure.h>
+#include <esp_camera.h>
+#include <Preferences.h>
 #include <time.h>
+#include <esp_wifi.h>
+#include <esp_heap_caps.h>
 #include <mbedtls/base64.h>
-#include <math.h>
-#include <vector>
+#include <ArduinoJson.h>
 
-// --- Pin Definitions ---
-#define PWDN_GPIO_NUM    -1
-#define RESET_GPIO_NUM   -1
-#define XCLK_GPIO_NUM    15
-#define SIOD_GPIO_NUM    4
-#define SIOC_GPIO_NUM    5
-#define Y9_GPIO_NUM      16
-#define Y8_GPIO_NUM      17
-#define Y7_GPIO_NUM      18
-#define Y6_GPIO_NUM      12
-#define Y5_GPIO_NUM      10
-#define Y4_GPIO_NUM      8
-#define Y3_GPIO_NUM      9
-#define Y2_GPIO_NUM      11
-#define VSYNC_GPIO_NUM   6
-#define HREF_GPIO_NUM    7
-#define PCLK_GPIO_NUM    13
+// Brownout disable
+#include "soc/soc.h"
+#include "soc/rtc_cntl_reg.h"
 
-#define SD_CLK  39
-#define SD_CMD  38
-#define SD_D0   40
+// ============================================================
+// PIN DEFINITIONS (USER EXACT)
+// ============================================================
 
-#define BTN_GND  41
-#define BTN_UP   1
-#define BTN_MID  2
-#define BTN_DOWN 42
+// Display SPI (HSPI)
+#define TFT_SCLK  46
+#define TFT_MOSI  45
+#define TFT_CS    21
+#define TFT_DC    47
+#define TFT_RST   43
 
-#define BAT_PIN  14
-#define RGB_PIN  48
+// Buttons
+#define BTN_UP    1
+#define BTN_MID   2
+#define BTN_DOWN  42
+#define BTN_GND   41
 
-// --- UI Colors ---
-#define COLOR_BLACK       0x0000
-#define COLOR_CARD_BG     0x1C1E 
-#define COLOR_FALLBACK_BG 0x18E3
-#define COLOR_WHITE       0xFFFF
-#define COLOR_GRAY        0x8410
-#define COLOR_GREEN       0x07E0
-#define COLOR_RED         0xF800
-#define COLOR_BLUE        0x001F
-#define COLOR_YELLOW      0xFFE0
-#define COLOR_MAGENTA     0xF81F
-#define COLOR_CYAN        0x07FF
+// NeoPixel
+#define NEO_PIN   48
 
-// --- Global Objects ---
-SPIClass hspi(HSPI);
-Adafruit_ST7789 tft = Adafruit_ST7789(&hspi, 21, 47, 43);
-U8G2_FOR_ADAFRUIT_GFX u8g2;
-Preferences prefs;
-WebServer server(80);
+// Battery ADC
+#define BAT_PIN   14
 
-enum State {
-    STATE_LOCK,
-    STATE_MAIN,
+// Camera OV2640 (USER EXACT PINS)
+#define CAM_PIN_PWDN    -1
+#define CAM_PIN_RESET   -1
+#define CAM_PIN_XCLK    15
+#define CAM_PIN_SIOD    4
+#define CAM_PIN_SIOC    5
+#define CAM_PIN_D7      16
+#define CAM_PIN_D6      17
+#define CAM_PIN_D5      18
+#define CAM_PIN_D4      12
+#define CAM_PIN_D3      10
+#define CAM_PIN_D2      8
+#define CAM_PIN_D1      9
+#define CAM_PIN_D0      11
+#define CAM_PIN_VSYNC   6
+#define CAM_PIN_HREF    7
+#define CAM_PIN_PCLK    13
+
+// ============================================================
+// CONSTANTS
+// ============================================================
+
+#define SCREEN_W        320
+#define SCREEN_H        240
+#define STATUS_BAR_H    20
+#define SPI_SPEED       40000000
+#define HOLD_THRESHOLD  500
+
+// Colors (RGB565)
+#define COL_BLACK       0x0000
+#define COL_WHITE       0xFFFF
+#define COL_CYAN        0x04FF
+#define COL_ORANGE      0xFA60
+#define COL_DARK_GRAY   0x18E3
+#define COL_GREEN       0x07E0
+#define COL_RED         0xF800
+#define COL_BLUE        0x001F
+#define COL_YELLOW      0xFFE0
+#define COL_PURPLE      0x780F
+#define COL_TEAL        0x0410
+#define COL_MINT        0x07F3
+#define COL_LIGHT_GRAY  0x7BEF
+#define COL_GOLD        0xFBE0
+#define COL_PINK        0xF81F
+
+// ============================================================
+// ENUMS
+// ============================================================
+
+enum AppState {
+    STATE_LOCK_SCREEN,
+    STATE_DESKTOP,
     STATE_CAMERA,
     STATE_AI_CHAT,
     STATE_SETTINGS,
-    STATE_DIAG,
-    STATE_AP_SETUP,
-    STATE_LOCK_SELECTOR,
-    STATE_RGB_MENU
+    STATE_CUSTOMIZE,
+    STATE_WIFI_SETUP,
+    STATE_LOCK_STYLE,
+    STATE_RGB_MENU,
+    STATE_DIAGNOSTICS,
+    STATE_GAMES_MENU,
+    STATE_SNAKE,
+    STATE_FLAPPY,
+    STATE_PONG
 };
 
-State currentState = STATE_LOCK;
-int menuIndex = 0;
-int settingsIndex = 0;
-int rgbIndex = 0;
-int activeRgbIndex = 0;
-int lockFileIndex = 0;
-bool ecoMode = false;
+enum DesktopLayout {
+    LAYOUT_VERTICAL,
+    LAYOUT_CENTERED,
+    LAYOUT_GRID
+};
+
+enum RGBMode {
+    RGB_OFF, RGB_WHITE, RGB_RED, RGB_GREEN, RGB_BLUE, RGB_YELLOW,
+    RGB_PURPLE, RGB_TEAL, RGB_RAINBOW, RGB_BREATHE, RGB_STROBE_MENU,
+    RGB_STROBE_POLICE, RGB_STROBE_DPS, RGB_STROBE_AMBULANCE,
+    RGB_STROBE_FSO, RGB_STROBE_CLUB, RGB_STROBE_FIRE,
+    RGB_STROBE_CYBER, RGB_STROBE_BEACON, RGB_STROBE_MATRIX,
+    RGB_STROBE_RAINBOW
+};
+
+// ============================================================
+// GLOBAL OBJECTS
+// ============================================================
+
+SPIClass hspi(HSPI);
+Adafruit_ST7789 tft = Adafruit_ST7789(&hspi, TFT_CS, TFT_DC, TFT_RST);
+U8G2_FOR_ADAFRUIT_GFX u8g2;
+WebServer server(80);
+Preferences prefs;
+
+// ============================================================
+// GLOBAL STATE
+// ============================================================
+
+AppState currentState = STATE_LOCK_SCREEN;
+AppState previousState = STATE_LOCK_SCREEN;
+
+// Time
+char timeStr[6] = "00:00";
+unsigned long lastTimeUpdate = 0;
+bool ntpSynced = false;
+
+// Battery
+float batteryVoltage = 4.2;
+int batteryPercent = 100;
+
+// Wi-Fi
 bool wifiConnected = false;
-
-String ssid = "";
-String pass = "";
-String apiUrl = "https://openrouter.ai/api/v1/chat/completions";
+String wifiSSID = "";
+String wifiPass = "";
 String apiKey = "";
-String model = "google/gemma-4-31b-it:free";
+String apiModel = "google/gemma-4-31b-it:free";
+String apiUrl = "https://openrouter.ai/api/v1/chat/completions";
+bool apMode = false;
 
-char lockScreenFile[64] = "";
-bool lockScreenIsMjpeg = false;
+// Customization
+uint16_t colHighlight = COL_CYAN;
+uint16_t colText = COL_WHITE;
+uint16_t colNeural = COL_ORANGE;
+uint8_t fontSize = 1;
+DesktopLayout desktopLayout = LAYOUT_VERTICAL;
+uint8_t sectionOrder[4] = {0, 1, 2, 3};
+bool strobeExpanded = false;
 
-bool btnUpState = false;
-bool btnMidState = false;
-bool btnDownState = false;
-unsigned long btnUpPressTime = 0;
-unsigned long btnMidPressTime = 0;
-unsigned long btnDownPressTime = 0;
-bool btnUpHoldHandled = false;
+// UI
+int menuIndex = 0;
+int menuMaxItems = 4;
+int settingsIndex = 0;
+int customizeIndex = 0;
+int rgbIndex = 0;
+int rgbScrollOffset = 0;
+int gameIndex = 0;
+int lastMenuIndex = -1;
 
-uint32_t diagStartTime = 0;
-unsigned long lastDiagUpdate = 0;
-bool lastBtnUpStateDiag = false;
-bool lastBtnMidStateDiag = false;
-bool lastBtnDownStateDiag = false;
+// Notification
+String notificationText = "";
+unsigned long notifStartTime = 0;
+bool notifActive = false;
 
-int photoCounter = 0;
-bool sdCardAvailable = false;
+// RGB
+RGBMode currentRGB = RGB_OFF;
+unsigned long lastRGBUpdate = 0;
+uint8_t rgbStep = 0;
+
+// Camera
+bool cameraInitialized = false;
+
+// AI Chat
 String aiResponse = "";
-int chatScrollOffset = 0;
+int aiScrollOffset = 0;
+uint8_t* aiPhotoBuf = nullptr;
+uint32_t aiPhotoLen = 0;
+int aiTotalPages = 1;
+int aiCurrentPage = 0;
 
-std::vector<String> lockFiles;
-void sendPhotoToAI(const char* path);
+// PSRAM buffers for images
+uint8_t* lockScreenBuf = nullptr;
+uint32_t lockScreenLen = 0;
+uint8_t* wallpaperBuf = nullptr;
+uint32_t wallpaperLen = 0;
+bool hasLockScreen = false;
+bool hasWallpaper = false;
+bool isMjpeg = false;
+unsigned long lastFrameTime = 0;
 
-const char* rgbModes[] = {"Выкл", "Белый фонарик", "Красный", "Зелёный", "Синий", "Жёлтый", "Фиолетовый", "Бирюзовый", "Радуга", "Стробоскоп", "Дыхание"};
+// Buttons
+unsigned long btnDownTime[3] = {0, 0, 0};
+bool btnHeld[3] = {false, false, false};
+bool btnPressed[3] = {false, false, false};
+int btnState[3] = {HIGH, HIGH, HIGH};
 
-// --- Helper Functions ---
-float getBatteryVoltage() {
-    int mv = analogReadMilliVolts(BAT_PIN);
-    return (mv * 2.0) / 1000.0; // 1:1 Divider
-}
+// Games state
+#define SNAKE_GRID_W 20
+#define SNAKE_GRID_H 15
+#define SNAKE_CELL_SIZE 16
+int snakeX[200], snakeY[200];
+int snakeLen = 3;
+int snakeDir = 0;
+int foodX, foodY;
+int snakeScore = 0;
+bool snakeGameOver = false;
+unsigned long lastSnakeMove = 0;
 
-int getBatteryPercent(float v) {
-    if (v > 4.2) v = 4.2;
-    if (v < 3.2) v = 3.2;
-    return map(v * 100, 320, 420, 0, 100);
-}
+float birdY = 120.0f;
+float birdVel = 0.0f;
+int pipeX[2] = {320, 480};
+int pipeGap[2] = {80, 120};
+int flappyScore = 0;
+bool flappyGameOver = false;
+unsigned long lastFlappyUpdate = 0;
 
-bool initSD() {
-    pinMode(SD_CLK, INPUT_PULLUP);
-    pinMode(SD_CMD, INPUT_PULLUP);
-    pinMode(SD_D0, INPUT_PULLUP);
-    SD_MMC.setPins(SD_CLK, SD_CMD, SD_D0);
+int paddleY = 100;
+int aiPaddleY = 100;
+float ballX = 160, ballY = 120;
+float ballVX = 2.5f, ballVY = 1.5f;
+int playerScore = 0, aiScore = 0;
+bool pongGameOver = false;
+unsigned long lastPongUpdate = 0;
+
+// ============================================================
+// FORWARD DECLARATIONS
+// ============================================================
+
+void drawStatusBar();
+void drawLockScreen();
+void drawDesktop();
+void drawDesktopPartial();
+void drawCamera();
+void drawAIChat();
+void drawAIChatPage();
+void drawSettings();
+void drawSettingsPartial();
+void drawCustomize();
+void drawCustomizePartial();
+void drawWiFiSetup();
+void drawLockStyle();
+void drawRGBMenu();
+void drawRGBMenuPartial();
+void drawDiagnostics();
+void drawGamesMenu();
+void drawGamesMenuPartial();
+void drawSnake();
+void drawFlappy();
+void drawPong();
+
+void initCamera();
+void deinitCamera();
+void takePhoto();
+void sendToAI();
+void cameraStreamLoop();
+
+void handleButtons();
+void handleShortPress(int btn);
+void handleLongPress(int btn);
+void handleStateTransition(AppState newState);
+void handleSettingsSelect();
+void handleCustomizeSelect();
+void handleRGBSelect();
+void handleGameSelect();
+void showNotification(String text);
+void drawNotification(String text);
+void updateRGB();
+void updateStatusBar();
+void redrawCurrentState();
+
+bool tft_output(int16_t x, int16_t y, uint16_t w, uint16_t h, uint16_t* bitmap);
+void loadImagesFromLittleFS();
+void setupWiFiAP();
+
+void savePreferences();
+void loadPreferences();
+
+void initSnake();
+void placeFood();
+void updateSnake();
+void initFlappy();
+void updateFlappy();
+void initPong();
+void updatePong();
+
+// ============================================================
+// SETUP
+// ============================================================
+
+void setup() {
+    // Disable brownout detector FIRST
+    WRITE_PERI_REG(RTC_CNTL_BROWN_OUT_REG, 0);
     
-    if (SD_MMC.begin("/sdcard", true, false, 20000000)) return true;
-    if (SD_MMC.begin("/sdcard", true, false, 10000000)) return true;
-    if (SD_MMC.begin("/sdcard", true, false, 400)) return true;
-    return false;
+    Serial.begin(115200);
+    delay(500);
+    
+    // Button pins
+    pinMode(BTN_UP, INPUT_PULLUP);
+    pinMode(BTN_MID, INPUT_PULLUP);
+    pinMode(BTN_DOWN, INPUT_PULLUP);
+    pinMode(BTN_GND, OUTPUT);
+    digitalWrite(BTN_GND, LOW);
+    
+    // Battery
+    pinMode(BAT_PIN, INPUT);
+    analogSetAttenuation(ADC_11db);
+    analogReadResolution(12);
+    
+    // NeoPixel
+    pinMode(NEO_PIN, OUTPUT);
+    neopixelWrite(NEO_PIN, 0, 0, 0);
+    
+    // Display init
+    hspi.begin(TFT_SCLK, -1, TFT_MOSI, TFT_CS);
+    tft.init(240, 320);
+    tft.setSPISpeed(SPI_SPEED);
+    tft.invertDisplay(true);
+    tft.setRotation(1);
+    tft.fillScreen(COL_BLACK);
+    
+    // U8g2 init
+    u8g2.begin(tft);
+    u8g2.setFontMode(1);
+    u8g2.setFontDirection(0);
+    
+    // TJpgDec init
+    TJpgDec.setJpgScale(1);
+    TJpgDec.setSwapBytes(true);
+    TJpgDec.setCallback(tft_output);
+    
+    // Preferences
+    loadPreferences();
+    
+    // Connect to saved Wi-Fi
+    if (wifiSSID.length() > 0) {
+        WiFi.mode(WIFI_STA);
+        WiFi.begin(wifiSSID.c_str(), wifiPass.c_str());
+        unsigned long startTime = millis();
+        while (WiFi.status() != WL_CONNECTED && millis() - startTime < 10000) {
+            delay(200);
+            Serial.print(".");
+        }
+        wifiConnected = (WiFi.status() == WL_CONNECTED);
+        if (wifiConnected) {
+            Serial.println("\nWiFi connected!");
+            Serial.println("IP: " + WiFi.localIP().toString());
+        }
+    }
+    
+    // LittleFS
+    if (!LittleFS.begin(true)) {
+        Serial.println("LittleFS mount failed");
+    }
+    loadImagesFromLittleFS();
+    
+    // NTP (MSK = UTC+3)
+    configTime(3 * 3600, 0, "pool.ntp.org", "time.nist.gov");
+    
+    // Initial screen
+    currentState = STATE_LOCK_SCREEN;
+    drawLockScreen();
+    
+    // Start AP for setup
+    setupWiFiAP();
 }
 
-bool initCamera(framesize_t fs) {
-    camera_config_t config;
-    config.ledc_channel = LEDC_CHANNEL_0;
-    config.ledc_timer = LEDC_TIMER_0;
-    config.pin_d0 = Y2_GPIO_NUM; config.pin_d1 = Y3_GPIO_NUM;
-    config.pin_d2 = Y4_GPIO_NUM; config.pin_d3 = Y5_GPIO_NUM;
-    config.pin_d4 = Y6_GPIO_NUM; config.pin_d5 = Y7_GPIO_NUM;
-    config.pin_d6 = Y8_GPIO_NUM; config.pin_d7 = Y9_GPIO_NUM;
-    config.pin_xclk = XCLK_GPIO_NUM; config.pin_pclk = PCLK_GPIO_NUM;
-    config.pin_vsync = VSYNC_GPIO_NUM; config.pin_href = HREF_GPIO_NUM;
-    config.pin_sccb_sda = SIOD_GPIO_NUM; config.pin_sccb_scl = SIOC_GPIO_NUM;
-    config.pin_pwdn = PWDN_GPIO_NUM; config.pin_reset = RESET_GPIO_NUM;
-    config.xclk_freq_hz = 20000000;
-    config.pixel_format = PIXFORMAT_JPEG;
-    config.grab_mode = CAMERA_GRAB_LATEST;
-    config.fb_location = CAMERA_FB_IN_PSRAM;
-    config.jpeg_quality = 10;
-    config.fb_count = 2;
-    config.frame_size = fs;
+// ============================================================
+// LOOP
+// ============================================================
 
-    return esp_camera_init(&config) == ESP_OK;
+void loop() {
+    handleButtons();
+    
+    // Time update
+    if (millis() - lastTimeUpdate > 10000) {
+        updateStatusBar();
+        lastTimeUpdate = millis();
+    }
+    
+    // Battery check
+    int raw = analogRead(BAT_PIN);
+    batteryVoltage = (raw / 4095.0) * 3.3 * 2.0;
+    if (batteryVoltage < 2.0) {
+        batteryPercent = 100;
+    } else {
+        batteryPercent = map((int)(batteryVoltage * 100), 300, 420, 0, 100);
+        if (batteryPercent > 100) batteryPercent = 100;
+        if (batteryPercent < 0) batteryPercent = 0;
+    }
+    
+    // RGB update
+    if (currentRGB != RGB_OFF) {
+        updateRGB();
+    }
+    
+    // State-specific updates
+    switch (currentState) {
+        case STATE_LOCK_SCREEN:
+            if (isMjpeg && hasLockScreen) {
+                if (millis() - lastFrameTime > 50) {
+                    TJpgDec.drawJpg(0, 0, lockScreenBuf, lockScreenLen);
+                    lastFrameTime = millis();
+                }
+            }
+            break;
+        case STATE_CAMERA:
+            cameraStreamLoop();
+            break;
+        case STATE_SNAKE:
+            if (!snakeGameOver && millis() - lastSnakeMove > 150) {
+                updateSnake();
+                lastSnakeMove = millis();
+            }
+            break;
+        case STATE_FLAPPY:
+            if (!flappyGameOver && millis() - lastFlappyUpdate > 30) {
+                updateFlappy();
+                lastFlappyUpdate = millis();
+            }
+            break;
+        case STATE_PONG:
+            if (!pongGameOver && millis() - lastPongUpdate > 16) {
+                updatePong();
+                lastPongUpdate = millis();
+            }
+            break;
+        default:
+            break;
+    }
+    
+    // Notification timeout
+    if (notifActive && millis() - notifStartTime > 3000) {
+        notifActive = false;
+        redrawCurrentState();
+    }
+    
+    // Web server
+    if (apMode) {
+        server.handleClient();
+    }
+    
+    delay(1);
 }
+
+// ============================================================
+// TFT CALLBACK
+// ============================================================
 
 bool tft_output(int16_t x, int16_t y, uint16_t w, uint16_t h, uint16_t* bitmap) {
     if (y >= tft.height()) return 0;
@@ -182,751 +482,1736 @@ bool tft_output(int16_t x, int16_t y, uint16_t w, uint16_t h, uint16_t* bitmap) 
     return 1;
 }
 
-bool drawJpgFromSDMMC(const char* path, int x, int y) {
-    File f = SD_MMC.open(path);
-    if (!f) return false;
-    size_t size = f.size();
-    uint8_t* buf = (uint8_t*)ps_malloc(size);
-    if (!buf) {
-        f.close();
-        return false;
-    }
-    f.read(buf, size);
-    f.close();
-    TJpgDec.drawJpg(x, y, buf, size);
-    free(buf);
-    return true;
-}
+// ============================================================
+// BUTTON HANDLING
+// ============================================================
 
-void drawStatusBar() {
-    tft.fillRect(0, 0, 320, 22, COLOR_BLACK);
-    
-    struct tm timeinfo;
-    if (getLocalTime(&timeinfo)) {
-        char timeStr[6];
-        strftime(timeStr, sizeof(timeStr), "%H:%M", &timeinfo);
-        u8g2.setFont(u8g2_font_6x13_t_cyrillic);
-        u8g2.setForegroundColor(COLOR_WHITE);
-        u8g2.setCursor(5, 15);
-        u8g2.print(timeStr);
-    }
-    
-    int wx = 250;
-    int wy = 6;
-    if (wifiConnected) {
-        tft.drawCircle(wx, wy + 10, 8, COLOR_GREEN);
-        tft.drawCircle(wx, wy + 10, 5, COLOR_GREEN);
-        tft.drawCircle(wx, wy + 10, 2, COLOR_GREEN);
-    } else {
-        tft.drawCircle(wx, wy + 10, 8, COLOR_RED);
-        tft.drawLine(wx - 6, wy + 4, wx + 6, wy + 16, COLOR_RED);
-    }
-    
-    int bx = 270, by = 6, bw = 24, bh = 12;
-    tft.drawRect(bx, by, bw, bh, COLOR_WHITE);
-    tft.fillRect(bx + bw, by + 3, 2, 6, COLOR_WHITE);
-    
-    float vbat = getBatteryVoltage();
-    int vpercent = getBatteryPercent(vbat);
-    int fillW = map(vpercent, 0, 100, 0, bw - 4);
-    uint16_t batColor = (vpercent > 20) ? COLOR_GREEN : COLOR_RED;
-    tft.fillRect(bx + 2, by + 2, fillW, bh - 4, batColor);
-    
-    char percStr[6];
-    sprintf(percStr, "%d%%", vpercent);
-    u8g2.setFont(u8g2_font_6x13_t_cyrillic);
-    u8g2.setForegroundColor(COLOR_WHITE);
-    u8g2.setCursor(300, 15);
-    u8g2.print(percStr);
-}
-
-void drawMainScreen() {
-    tft.fillScreen(COLOR_BLACK);
-    drawStatusBar();
-    
-    int cardW = 90, cardH = 90, spacing = 12;
-    int startX = (320 - (3 * cardW + 2 * spacing)) / 2;
-    int startY = 60;
-    
-    const char* icons[] = {"/icons/camera.jpg", "/icons/ai.jpg", "/icons/settings.jpg"};
-    const char* labels[] = {"Камера", "ИИ-Чат", "Настройки"};
+void handleButtons() {
+    int pins[3] = {BTN_UP, BTN_MID, BTN_DOWN};
     
     for (int i = 0; i < 3; i++) {
-        int x = startX + i * (cardW + spacing);
-        tft.fillRoundRect(x, startY, cardW, cardH, 12, COLOR_FALLBACK_BG);
+        int reading = digitalRead(pins[i]);
         
-        bool hasIcon = false;
-        if (sdCardAvailable) {
-            File f = SD_MMC.open(icons[i]);
-            if (f) {
-                f.close();
-                hasIcon = true;
-                drawJpgFromSDMMC(icons[i], x + 9, startY + 9);
-                tft.drawRoundRect(x + 9, startY + 9, 72, 72, 8, COLOR_BLACK); 
+        if (reading == LOW && btnState[i] == HIGH) {
+            btnState[i] = LOW;
+            btnDownTime[i] = millis();
+            btnPressed[i] = true;
+            btnHeld[i] = false;
+        }
+        else if (reading == HIGH && btnState[i] == LOW) {
+            btnState[i] = HIGH;
+            unsigned long pressDuration = millis() - btnDownTime[i];
+            
+            if (pressDuration < HOLD_THRESHOLD && btnPressed[i]) {
+                handleShortPress(i);
             }
+            btnPressed[i] = false;
+            btnHeld[i] = false;
         }
-        if (!hasIcon) {
-            tft.drawCircle(x + 45, startY + 35, 15, COLOR_GRAY);
-            tft.drawLine(x + 35, startY + 35, x + 55, startY + 35, COLOR_GRAY);
-            tft.drawLine(x + 45, startY + 25, x + 45, startY + 45, COLOR_GRAY);
-        }
-        
-        u8g2.setFont(u8g2_font_6x13_t_cyrillic);
-        u8g2.setForegroundColor(COLOR_WHITE);
-        int tw = u8g2.getUTF8Width(labels[i]);
-        u8g2.setCursor(x + (cardW - tw)/2, startY + cardH + 15);
-        u8g2.print(labels[i]);
-        
-        if (i == menuIndex) {
-            tft.drawRoundRect(x - 2, startY - 2, cardW + 4, cardH + 4, 14, COLOR_WHITE);
+        else if (reading == LOW && btnState[i] == LOW) {
+            if (!btnHeld[i] && millis() - btnDownTime[i] >= HOLD_THRESHOLD) {
+                btnHeld[i] = true;
+                handleLongPress(i);
+            }
         }
     }
 }
+
+void handleShortPress(int btn) {
+    switch (currentState) {
+        case STATE_LOCK_SCREEN:
+            if (btn == 1) handleStateTransition(STATE_DESKTOP);
+            break;
+            
+        case STATE_DESKTOP:
+            if (btn == 0 && menuIndex > 0) {
+                lastMenuIndex = menuIndex;
+                menuIndex--;
+                drawDesktopPartial();
+            } else if (btn == 2 && menuIndex < 3) {
+                lastMenuIndex = menuIndex;
+                menuIndex++;
+                drawDesktopPartial();
+            } else if (btn == 1) {
+                int section = sectionOrder[menuIndex];
+                if (section == 0) handleStateTransition(STATE_CAMERA);
+                else if (section == 1) { /* Need photo first */ }
+                else if (section == 2) handleStateTransition(STATE_SETTINGS);
+                else if (section == 3) handleStateTransition(STATE_GAMES_MENU);
+            }
+            break;
+            
+        case STATE_CAMERA:
+            if (btn == 1) {
+                takePhoto();
+                deinitCamera();
+                sendToAI();
+                handleStateTransition(STATE_AI_CHAT);
+            }
+            break;
+            
+        case STATE_AI_CHAT:
+            if (btn == 0 && aiCurrentPage > 0) {
+                aiCurrentPage--;
+                drawAIChatPage();
+            } else if (btn == 2 && aiCurrentPage < aiTotalPages - 1) {
+                aiCurrentPage++;
+                drawAIChatPage();
+            }
+            break;
+            
+        case STATE_SETTINGS:
+            if (btn == 0 && settingsIndex > 0) {
+                lastMenuIndex = settingsIndex;
+                settingsIndex--;
+                drawSettingsPartial();
+            } else if (btn == 2 && settingsIndex < 5) {
+                lastMenuIndex = settingsIndex;
+                settingsIndex++;
+                drawSettingsPartial();
+            } else if (btn == 1) {
+                handleSettingsSelect();
+            }
+            break;
+            
+        case STATE_CUSTOMIZE:
+            if (btn == 0 && customizeIndex > 0) {
+                lastMenuIndex = customizeIndex;
+                customizeIndex--;
+                drawCustomizePartial();
+            } else if (btn == 2 && customizeIndex < 5) {
+                lastMenuIndex = customizeIndex;
+                customizeIndex++;
+                drawCustomizePartial();
+            } else if (btn == 1) {
+                handleCustomizeSelect();
+            }
+            break;
+            
+        case STATE_RGB_MENU: {
+            int totalItems = strobeExpanded ? 21 : 11;
+            if (btn == 0 && rgbIndex > 0) {
+                rgbIndex--;
+                drawRGBMenuPartial();
+            } else if (btn == 2 && rgbIndex < totalItems - 1) {
+                rgbIndex++;
+                drawRGBMenuPartial();
+            } else if (btn == 1) {
+                handleRGBSelect();
+            }
+            break;
+        }
+            
+        case STATE_GAMES_MENU:
+            if (btn == 0 && gameIndex > 0) {
+                lastMenuIndex = gameIndex;
+                gameIndex--;
+                drawGamesMenuPartial();
+            } else if (btn == 2 && gameIndex < 2) {
+                lastMenuIndex = gameIndex;
+                gameIndex++;
+                drawGamesMenuPartial();
+            } else if (btn == 1) {
+                handleGameSelect();
+            }
+            break;
+            
+        case STATE_SNAKE:
+            if (btn == 0) snakeDir = (snakeDir + 3) % 4;
+            else if (btn == 2) snakeDir = (snakeDir + 1) % 4;
+            else if (btn == 1 && snakeGameOver) initSnake();
+            break;
+            
+        case STATE_FLAPPY:
+            if (btn == 1 || btn == 0) {
+                if (flappyGameOver) initFlappy();
+                else birdVel = -4.0f;
+            }
+            break;
+            
+        case STATE_PONG:
+            if (btn == 0) {
+                paddleY -= 15;
+                if (paddleY < STATUS_BAR_H) paddleY = STATUS_BAR_H;
+            } else if (btn == 2) {
+                paddleY += 15;
+                if (paddleY > SCREEN_H - 40) paddleY = SCREEN_H - 40;
+            } else if (btn == 1 && pongGameOver) initPong();
+            break;
+            
+        default:
+            break;
+    }
+}
+
+void handleLongPress(int btn) {
+    if (btn == 1) {
+        switch (currentState) {
+            case STATE_CUSTOMIZE:
+            case STATE_RGB_MENU:
+            case STATE_LOCK_STYLE:
+            case STATE_DIAGNOSTICS:
+            case STATE_WIFI_SETUP:
+                handleStateTransition(STATE_SETTINGS);
+                break;
+            case STATE_CAMERA:
+                deinitCamera();
+                handleStateTransition(STATE_DESKTOP);
+                break;
+            case STATE_AI_CHAT:
+            case STATE_SETTINGS:
+            case STATE_GAMES_MENU:
+            case STATE_SNAKE:
+            case STATE_FLAPPY:
+            case STATE_PONG:
+                handleStateTransition(STATE_DESKTOP);
+                break;
+            case STATE_DESKTOP:
+                handleStateTransition(STATE_LOCK_SCREEN);
+                break;
+            default:
+                break;
+        }
+    }
+}
+
+// ============================================================
+// STATE TRANSITIONS
+// ============================================================
+
+void handleStateTransition(AppState newState) {
+    previousState = currentState;
+    currentState = newState;
+    menuIndex = 0;
+    lastMenuIndex = -1;
+    
+    tft.fillScreen(COL_BLACK);
+    
+    switch (newState) {
+        case STATE_LOCK_SCREEN: drawLockScreen(); break;
+        case STATE_DESKTOP: drawDesktop(); break;
+        case STATE_CAMERA: initCamera(); drawCamera(); break;
+        case STATE_AI_CHAT: drawAIChat(); break;
+        case STATE_SETTINGS: settingsIndex = 0; drawSettings(); break;
+        case STATE_CUSTOMIZE: customizeIndex = 0; drawCustomize(); break;
+        case STATE_WIFI_SETUP: drawWiFiSetup(); break;
+        case STATE_LOCK_STYLE: drawLockStyle(); break;
+        case STATE_RGB_MENU: rgbIndex = 0; strobeExpanded = false; rgbScrollOffset = 0; drawRGBMenu(); break;
+        case STATE_DIAGNOSTICS: drawDiagnostics(); break;
+        case STATE_GAMES_MENU: gameIndex = 0; drawGamesMenu(); break;
+        case STATE_SNAKE: initSnake(); drawSnake(); break;
+        case STATE_FLAPPY: initFlappy(); drawFlappy(); break;
+        case STATE_PONG: initPong(); drawPong(); break;
+        default: break;
+    }
+}
+
+void redrawCurrentState() {
+    tft.fillScreen(COL_BLACK);
+    switch (currentState) {
+        case STATE_LOCK_SCREEN: drawLockScreen(); break;
+        case STATE_DESKTOP: drawDesktop(); break;
+        case STATE_CAMERA: drawCamera(); break;
+        case STATE_AI_CHAT: drawAIChat(); break;
+        case STATE_SETTINGS: drawSettings(); break;
+        case STATE_CUSTOMIZE: drawCustomize(); break;
+        case STATE_RGB_MENU: drawRGBMenu(); break;
+        case STATE_GAMES_MENU: drawGamesMenu(); break;
+        case STATE_SNAKE: drawSnake(); break;
+        case STATE_FLAPPY: drawFlappy(); break;
+        case STATE_PONG: drawPong(); break;
+        default: break;
+    }
+}
+
+// ============================================================
+// STATUS BAR
+// ============================================================
+
+void drawStatusBar() {
+    tft.fillRect(0, 0, SCREEN_W, STATUS_BAR_H, COL_BLACK);
+    
+    // Time (left)
+    u8g2.setFont(u8g2_font_6x12_t_cyrillic);
+    u8g2.setForegroundColor(COL_WHITE);
+    u8g2.setCursor(4, 14);
+    u8g2.print(timeStr);
+    
+    // Wi-Fi icon (right side) - 3 arcs
+    int wx = SCREEN_W - 55;
+    int wy = 4;
+    if (wifiConnected) {
+        // Outer arc
+        tft.drawFastHLine(wx - 6, wy, 13, COL_GREEN);
+        // Middle arc
+        tft.drawFastHLine(wx - 4, wy + 3, 9, COL_GREEN);
+        // Inner arc
+        tft.drawFastHLine(wx - 2, wy + 6, 5, COL_GREEN);
+        // Center dot
+        tft.fillCircle(wx, wy + 10, 1, COL_GREEN);
+    } else {
+        tft.fillCircle(wx, 10, 3, COL_RED);
+    }
+    
+    // Battery
+    int bx = SCREEN_W - 32;
+    tft.drawRect(bx, 4, 22, 12, COL_WHITE);
+    tft.fillRect(bx + 22, 7, 3, 6, COL_WHITE);
+    int fillW = map(batteryPercent, 0, 100, 0, 20);
+    if (fillW > 0) {
+        uint16_t batCol = (batteryPercent > 20) ? COL_GREEN : COL_RED;
+        tft.fillRect(bx + 1, 5, fillW, 10, batCol);
+    }
+    
+    // Percentage text
+    u8g2.setCursor(bx - 28, 14);
+    u8g2.printf("%d%%", batteryPercent);
+}
+
+void updateStatusBar() {
+    struct tm timeinfo;
+    if (getLocalTime(&timeinfo, 50)) {
+        sprintf(timeStr, "%02d:%02d", timeinfo.tm_hour, timeinfo.tm_min);
+        ntpSynced = true;
+    }
+    
+    wifiConnected = (WiFi.status() == WL_CONNECTED);
+    
+    if (currentState != STATE_LOCK_SCREEN && currentState != STATE_CAMERA) {
+        drawStatusBar();
+    }
+}
+
+// ============================================================
+// LOCK SCREEN
+// ============================================================
 
 void drawLockScreen() {
-    tft.fillScreen(COLOR_BLACK);
-    if (strlen(lockScreenFile) == 0 && sdCardAvailable) {
-        File root = SD_MMC.open("/lock screen");
-        if (root && root.isDirectory()) {
-            File file = root.openNextFile();
-            while(file) {
-                String name = file.name();
-                if (name.endsWith(".jpg") || name.endsWith(".mjpeg")) {
-                    strcpy(lockScreenFile, file.path());
-                    prefs.putString("lockscreen", lockScreenFile);
-                    break;
-                }
-                file = root.openNextFile();
-            }
-        }
-        if (root) root.close();
+    tft.fillScreen(COL_BLACK);
+    
+    if (hasLockScreen && lockScreenBuf) {
+        TJpgDec.drawJpg(0, 0, lockScreenBuf, lockScreenLen);
     }
     
-    if (strlen(lockScreenFile) > 0) {
-        String fname = String(lockScreenFile);
-        lockScreenIsMjpeg = fname.endsWith(".mjpeg");
-        if (!lockScreenIsMjpeg) {
-            drawJpgFromSDMMC(lockScreenFile, 0, 0);
-        }
-    } else {
-        u8g2.setFont(u8g2_font_6x13_t_cyrillic);
-        u8g2.setForegroundColor(COLOR_GRAY);
-        String txt = "Нажмите среднюю кнопку";
-        int tw = u8g2.getUTF8Width(txt.c_str());
-        u8g2.setCursor((320 - tw)/2, 220);
-        u8g2.print(txt);
-    }
+    u8g2.setFont(u8g2_font_5x8_t_cyrillic);
+    u8g2.setForegroundColor(COL_WHITE);
+    String txt = "Нажмите среднюю";
+    int16_t tw = txt.length() * 5;
+    u8g2.setCursor((SCREEN_W - tw) / 2, SCREEN_H - 6);
+    u8g2.print(txt);
 }
 
-void drawSettingsScreen() {
-    tft.fillScreen(COLOR_BLACK);
+// ============================================================
+// DESKTOP
+// ============================================================
+
+const char* sectionNames[4] = {"Камера", "Нейронка", "Настройки", "Игры"};
+
+void drawDesktop() {
+    if (hasWallpaper && wallpaperBuf) {
+        TJpgDec.drawJpg(0, 0, wallpaperBuf, wallpaperLen);
+    } else {
+        tft.fillScreen(COL_BLACK);
+    }
+    
     drawStatusBar();
     
-    u8g2.setFont(u8g2_font_7x14B_t_cyrillic);
-    u8g2.setForegroundColor(COLOR_WHITE);
-    u8g2.setCursor(10, 40);
-    u8g2.print("Настройки");
+    int startY = STATUS_BAR_H + 20;
     
-    const char* items[] = {"Wi-Fi и API", "Стиль блокировки", "RGB подсветка", "Эконом-режим", "Диагностика"};
-    uint16_t iconColors[] = {COLOR_BLUE, COLOR_YELLOW, COLOR_MAGENTA, COLOR_GREEN, COLOR_CYAN};
-    
-    for (int i = 0; i < 5; i++) {
-        int y = 60 + i * 35;
-        uint16_t bg = (i == settingsIndex) ? 0x2C2C2E : COLOR_CARD_BG;
-        tft.fillRoundRect(10, y, 300, 30, 8, bg);
-        tft.fillCircle(25, y + 15, 8, iconColors[i]); 
+    if (desktopLayout == LAYOUT_GRID) {
+        for (int i = 0; i < 4; i++) {
+            int section = sectionOrder[i];
+            int gx = (i % 2) * 150 + 10;
+            int gy = (i / 2) * 90 + startY;
+            
+            uint16_t col = (i == menuIndex) ? colHighlight : COL_DARK_GRAY;
+            tft.fillRoundRect(gx, gy, 140, 70, 8, col);
+            tft.drawRoundRect(gx, gy, 140, 70, 8, colText);
+            
+            u8g2.setFont(u8g2_font_6x13_t_cyrillic);
+            uint16_t textCol = (section == 1) ? colNeural : colText;
+            u8g2.setForegroundColor(textCol);
+            
+            String name = sectionNames[section];
+            int16_t tw = name.length() * 6;
+            u8g2.setCursor(gx + (140 - tw) / 2, gy + 40);
+            u8g2.print(name);
+        }
+    } else {
+        int xOff = (desktopLayout == LAYOUT_CENTERED) ? 40 : 10;
+        int itemH = 36;
         
-        u8g2.setFont(u8g2_font_6x13_t_cyrillic);
-        u8g2.setForegroundColor(COLOR_WHITE);
-        u8g2.setCursor(45, y + 20);
-        u8g2.print(items[i]);
-        
-        if (i == 3) {
-            tft.fillRoundRect(260, y + 8, 30, 14, 7, ecoMode ? COLOR_GREEN : COLOR_GRAY);
-            tft.fillCircle(ecoMode ? 283 : 267, y + 15, 5, COLOR_WHITE);
+        for (int i = 0; i < 4; i++) {
+            int section = sectionOrder[i];
+            int y = startY + i * (itemH + 8);
+            
+            uint16_t col = (i == menuIndex) ? colHighlight : COL_DARK_GRAY;
+            tft.fillRoundRect(xOff, y, SCREEN_W - xOff * 2, itemH, 6, col);
+            
+            u8g2.setFont(u8g2_font_6x13_t_cyrillic);
+            uint16_t textCol = (section == 1) ? colNeural : colText;
+            u8g2.setForegroundColor(textCol);
+            u8g2.setCursor(xOff + 12, y + 24);
+            u8g2.print(sectionNames[section]);
         }
     }
 }
 
-int drawWrappedText(String text, int x, int y, int maxW, int lineHeight) {
-    int currentY = y;
-    String currentLine = "";
-    for (int i = 0; i < text.length(); i++) {
-        char c = text[i];
-        String testLine = currentLine + c;
-        int w = u8g2.getUTF8Width(testLine.c_str());
-        if (w > maxW && currentLine.length() > 0) {
-            if (currentY >= 45 && currentY <= 240) {
-                u8g2.setCursor(x, currentY);
-                u8g2.print(currentLine);
+void drawDesktopPartial() {
+    if (desktopLayout == LAYOUT_GRID) {
+        if (lastMenuIndex >= 0 && lastMenuIndex != menuIndex) {
+            int oldSec = sectionOrder[lastMenuIndex];
+            int gx = (lastMenuIndex % 2) * 150 + 10;
+            int gy = (lastMenuIndex / 2) * 90 + STATUS_BAR_H + 20;
+            tft.fillRoundRect(gx, gy, 140, 70, 8, COL_DARK_GRAY);
+            tft.drawRoundRect(gx, gy, 140, 70, 8, colText);
+            u8g2.setFont(u8g2_font_6x13_t_cyrillic);
+            uint16_t textCol = (oldSec == 1) ? colNeural : colText;
+            u8g2.setForegroundColor(textCol);
+            String name = sectionNames[oldSec];
+            int16_t tw = name.length() * 6;
+            u8g2.setCursor(gx + (140 - tw) / 2, gy + 40);
+            u8g2.print(name);
+        }
+        
+        int newSec = sectionOrder[menuIndex];
+        int gx = (menuIndex % 2) * 150 + 10;
+        int gy = (menuIndex / 2) * 90 + STATUS_BAR_H + 20;
+        tft.fillRoundRect(gx, gy, 140, 70, 8, colHighlight);
+        tft.drawRoundRect(gx, gy, 140, 70, 8, colText);
+        u8g2.setFont(u8g2_font_6x13_t_cyrillic);
+        uint16_t textCol = (newSec == 1) ? colNeural : colText;
+        u8g2.setForegroundColor(textCol);
+        String name = sectionNames[newSec];
+        int16_t tw = name.length() * 6;
+        u8g2.setCursor(gx + (140 - tw) / 2, gy + 40);
+        u8g2.print(name);
+    } else {
+        int xOff = (desktopLayout == LAYOUT_CENTERED) ? 40 : 10;
+        int itemH = 36;
+        
+        if (lastMenuIndex >= 0 && lastMenuIndex != menuIndex) {
+            int y = STATUS_BAR_H + 20 + lastMenuIndex * (itemH + 8);
+            tft.fillRoundRect(xOff, y, SCREEN_W - xOff * 2, itemH, 6, COL_DARK_GRAY);
+            u8g2.setFont(u8g2_font_6x13_t_cyrillic);
+            int sec = sectionOrder[lastMenuIndex];
+            uint16_t textCol = (sec == 1) ? colNeural : colText;
+            u8g2.setForegroundColor(textCol);
+            u8g2.setCursor(xOff + 12, y + 24);
+            u8g2.print(sectionNames[sec]);
+        }
+        
+        int y = STATUS_BAR_H + 20 + menuIndex * (itemH + 8);
+        tft.fillRoundRect(xOff, y, SCREEN_W - xOff * 2, itemH, 6, colHighlight);
+        u8g2.setFont(u8g2_font_6x13_t_cyrillic);
+        int sec = sectionOrder[menuIndex];
+        uint16_t textCol = (sec == 1) ? colNeural : colText;
+        u8g2.setForegroundColor(textCol);
+        u8g2.setCursor(xOff + 12, y + 24);
+        u8g2.print(sectionNames[sec]);
+    }
+}
+
+// ============================================================
+// CAMERA
+// ============================================================
+
+void initCamera() {
+    if (cameraInitialized) return;
+    
+    camera_config_t config;
+    config.ledc_channel = LEDC_CHANNEL_0;
+    config.ledc_timer = LEDC_TIMER_0;
+    config.pin_d0 = CAM_PIN_D0;
+    config.pin_d1 = CAM_PIN_D1;
+    config.pin_d2 = CAM_PIN_D2;
+    config.pin_d3 = CAM_PIN_D3;
+    config.pin_d4 = CAM_PIN_D4;
+    config.pin_d5 = CAM_PIN_D5;
+    config.pin_d6 = CAM_PIN_D6;
+    config.pin_d7 = CAM_PIN_D7;
+    config.pin_xclk = CAM_PIN_XCLK;
+    config.pin_pclk = CAM_PIN_PCLK;
+    config.pin_vsync = CAM_PIN_VSYNC;
+    config.pin_href = CAM_PIN_HREF;
+    config.pin_sscb_sda = CAM_PIN_SIOD;
+    config.pin_sscb_scl = CAM_PIN_SIOC;
+    config.pin_pwdn = CAM_PIN_PWDN;
+    config.pin_reset = CAM_PIN_RESET;
+    config.xclk_freq_hz = 20000000;
+    config.pixel_format = PIXFORMAT_JPEG;
+    config.frame_size = FRAMESIZE_QVGA;
+    config.jpeg_quality = 12;
+    config.fb_count = 2;
+    config.fb_location = CAMERA_FB_IN_PSRAM;
+    config.grab_mode = CAMERA_GRAB_LATEST;
+    
+    if (esp_camera_init(&config) == ESP_OK) {
+        cameraInitialized = true;
+    }
+}
+
+void deinitCamera() {
+    if (cameraInitialized) {
+        esp_camera_deinit();
+        cameraInitialized = false;
+    }
+}
+
+void drawCamera() {
+    tft.fillScreen(COL_BLACK);
+    
+    if (!cameraInitialized) {
+        u8g2.setFont(u8g2_font_6x13_t_cyrillic);
+        u8g2.setForegroundColor(COL_WHITE);
+        u8g2.setCursor(80, 120);
+        u8g2.print("Ошибка камеры");
+        return;
+    }
+    
+    sensor_t *s = esp_camera_sensor_get();
+    if (s) {
+        s->set_framesize(s, FRAMESIZE_QVGA);
+    }
+}
+
+void cameraStreamLoop() {
+    if (!cameraInitialized) return;
+    
+    camera_fb_t *fb = esp_camera_fb_get();
+    if (!fb) return;
+    
+    if (fb->format == PIXFORMAT_JPEG) {
+        TJpgDec.drawJpg(0, 0, fb->buf, fb->len);
+    }
+    
+    // Crosshair corners
+    tft.drawRect(0, 0, 25, 25, COL_WHITE);
+    tft.drawRect(SCREEN_W - 25, 0, 25, 25, COL_WHITE);
+    tft.drawRect(0, SCREEN_H - 25, 25, 25, COL_WHITE);
+    tft.drawRect(SCREEN_W - 25, SCREEN_H - 25, 25, 25, COL_WHITE);
+    
+    esp_camera_fb_return(fb);
+}
+
+void takePhoto() {
+    if (!cameraInitialized) return;
+    
+    sensor_t *s = esp_camera_sensor_get();
+    if (s) {
+        s->set_framesize(s, FRAMESIZE_SVGA);
+        s->set_quality(s, 10);
+    }
+    
+    for (int i = 0; i < 4; i++) {
+        camera_fb_t *fb = esp_camera_fb_get();
+        if (fb) esp_camera_fb_return(fb);
+    }
+    
+    camera_fb_t *fb = esp_camera_fb_get();
+    if (fb && fb->format == PIXFORMAT_JPEG) {
+        if (aiPhotoBuf) free(aiPhotoBuf);
+        aiPhotoLen = fb->len;
+        aiPhotoBuf = (uint8_t*)ps_malloc(aiPhotoLen);
+        if (aiPhotoBuf) {
+            memcpy(aiPhotoBuf, fb->buf, aiPhotoLen);
+        }
+    }
+    if (fb) esp_camera_fb_return(fb);
+}
+
+// ============================================================
+// AI CHAT
+// ============================================================
+
+void sendToAI() {
+    if (!wifiConnected && wifiSSID.length() > 0) {
+        WiFi.begin(wifiSSID.c_str(), wifiPass.c_str());
+        unsigned long start = millis();
+        while (WiFi.status() != WL_CONNECTED && millis() - start < 10000) {
+            delay(100);
+        }
+        wifiConnected = (WiFi.status() == WL_CONNECTED);
+    }
+    
+    if (!wifiConnected || !aiPhotoBuf || aiPhotoLen == 0) {
+        aiResponse = "Нет Wi-Fi или фото.";
+        aiTotalPages = 1;
+        aiCurrentPage = 0;
+        return;
+    }
+    
+    // Base64 encode photo
+    size_t b64_len = 0;
+    int estimated = aiPhotoLen * 4 / 3 + 16;
+    unsigned char* b64_buf = (unsigned char*)ps_malloc(estimated);
+    if (!b64_buf) {
+        aiResponse = "Ошибка памяти PSRAM";
+        return;
+    }
+    
+    int ret = mbedtls_base64_encode(b64_buf, estimated, &b64_len, aiPhotoBuf, aiPhotoLen);
+    if (ret != 0) {
+        free(b64_buf);
+        aiResponse = "Ошибка кодирования base64";
+        return;
+    }
+    b64_buf[b64_len] = '\0';
+    
+    // Build JSON payload
+    StaticJsonDocument<4096> payload;
+    payload["model"] = apiModel;
+    JsonArray messages = payload.createNestedArray("messages");
+    JsonObject msg = messages.createNestedObject();
+    msg["role"] = "user";
+    JsonArray content = msg.createNestedArray("content");
+    
+    JsonObject textPart = content.createNestedObject();
+    textPart["type"] = "text";
+    textPart["text"] = "Реши задачу с фото кратко и по шагам на русском языке.";
+    
+    JsonObject imagePart = content.createNestedObject();
+    imagePart["type"] = "image_url";
+    JsonObject imageUrl = imagePart.createNestedObject("image_url");
+    String dataUrl = "data:image/jpeg;base64," + String((char*)b64_buf);
+    imageUrl["url"] = dataUrl;
+    
+    free(b64_buf);
+    
+    String jsonPayload;
+    serializeJson(payload, jsonPayload);
+    
+    // Send request
+    WiFiClientSecure client;
+    client.setInsecure();
+    
+    HTTPClient https;
+    https.begin(client, apiUrl);
+    https.addHeader("Content-Type", "application/json");
+    https.addHeader("Authorization", "Bearer " + apiKey);
+    https.setTimeout(30000);
+    
+    int httpCode = https.POST(jsonPayload);
+    
+    if (httpCode == HTTP_CODE_OK || httpCode == 200) {
+        String resp = https.getString();
+        
+        StaticJsonDocument<8192> doc;
+        DeserializationError error = deserializeJson(doc, resp);
+        
+        if (!error) {
+            JsonArray choices = doc["choices"];
+            if (choices.size() > 0) {
+                const char* content = choices[0]["message"]["content"];
+                if (content) {
+                    aiResponse = String(content);
+                    aiResponse.replace("\\n", "\n");
+                } else {
+                    aiResponse = "Пустой ответ от ИИ";
+                }
+            } else {
+                aiResponse = "Нет choices в ответе";
             }
-            currentY += lineHeight;
-            currentLine = String(c);
         } else {
-            currentLine = testLine;
+            aiResponse = "Ошибка JSON: " + String(error.c_str());
         }
+    } else {
+        aiResponse = "Ошибка HTTP: " + String(httpCode);
     }
-    if (currentLine.length() > 0) {
-        if (currentY >= 45 && currentY <= 240) {
-            u8g2.setCursor(x, currentY);
-            u8g2.print(currentLine);
-        }
-        currentY += lineHeight;
+    
+    https.end();
+    
+    // Calculate pages
+    int linesPer = (SCREEN_H - STATUS_BAR_H - 40) / 14;
+    int totalLines = aiResponse.length() / 38;
+    for (int i = 0; i < aiResponse.length(); i++) {
+        if (aiResponse[i] == '\n') totalLines++;
     }
-    return currentY;
+    aiTotalPages = (totalLines / linesPer) + 1;
+    if (aiTotalPages < 1) aiTotalPages = 1;
+    aiCurrentPage = 0;
 }
 
 void drawAIChat() {
-    tft.fillScreen(COLOR_BLACK);
+    tft.fillScreen(COL_BLACK);
     drawStatusBar();
-    u8g2.setFont(u8g2_font_7x14B_t_cyrillic);
-    u8g2.setForegroundColor(COLOR_CYAN);
-    u8g2.setCursor(10, 35);
-    u8g2.print("ИИ-Ассистент");
-    
-    tft.fillRect(0, 45, 312, 195, COLOR_BLACK);
-    tft.fillRect(312, 45, 4, 195, COLOR_GRAY);
     
     u8g2.setFont(u8g2_font_6x13_t_cyrillic);
-    u8g2.setForegroundColor(COLOR_WHITE);
-    drawWrappedText(aiResponse, 10, 60 - (chatScrollOffset * 15), 290, 15);
+    u8g2.setForegroundColor(colNeural);
+    u8g2.setCursor(4, STATUS_BAR_H + 16);
+    u8g2.print("Нейронка:");
+    
+    drawAIChatPage();
 }
 
-void drawDiagnostics() {
-    tft.fillScreen(COLOR_BLACK);
-    drawStatusBar();
-    u8g2.setFont(u8g2_font_7x14B_t_cyrillic);
-    u8g2.setForegroundColor(COLOR_WHITE);
-    u8g2.setCursor(10, 40);
-    u8g2.print("Диагностика");
+void drawAIChatPage() {
+    int startY = STATUS_BAR_H + 24;
+    int lineH = 14;
+    int maxLines = (SCREEN_H - startY - 20) / lineH;
     
-    bool up = !digitalRead(BTN_UP);
-    bool mid = !digitalRead(BTN_MID);
-    bool down = !digitalRead(BTN_DOWN);
+    tft.fillRect(0, startY, SCREEN_W, SCREEN_H - startY, COL_BLACK);
     
-    int y = 60;
     u8g2.setFont(u8g2_font_6x13_t_cyrillic);
+    u8g2.setForegroundColor(colText);
     
-    u8g2.setCursor(10, y); u8g2.print("UP:");
-    tft.fillCircle(40, y - 4, 6, up ? COLOR_GREEN : COLOR_GRAY);
+    int startChar = aiCurrentPage * maxLines * 38;
+    if (startChar > (int)aiResponse.length()) startChar = 0;
     
-    u8g2.setCursor(80, y); u8g2.print("MID:");
-    tft.fillCircle(115, y - 4, 6, mid ? COLOR_GREEN : COLOR_GRAY);
-    
-    u8g2.setCursor(150, y); u8g2.print("DOWN:");
-    tft.fillCircle(195, y - 4, 6, down ? COLOR_GREEN : COLOR_GRAY);
-    
-    y += 20;
-    if (sdCardAvailable) {
-        uint64_t cardSize = SD_MMC.cardSize() / (1024 * 1024);
-        uint64_t freeSize = (SD_MMC.totalBytes() - SD_MMC.usedBytes()) / (1024 * 1024);
-        u8g2.setCursor(10, y);
-        u8g2.printf("SD: OK (%llu/%llu MB)", freeSize, cardSize);
-    } else {
-        u8g2.setCursor(10, y); u8g2.print("SD: ERROR");
+    String pageText = aiResponse.substring(startChar);
+    int maxChars = maxLines * 38;
+    if ((int)pageText.length() > maxChars) {
+        pageText = pageText.substring(0, maxChars);
     }
     
-    y += 15;
-    esp_err_t cam_err = esp_camera_init(NULL); // Just to test state roughly, or deinit/init
-    // Better to check if sensor is initialized
-    sensor_t * s = esp_camera_sensor_get();
-    if (s) {
-        u8g2.setCursor(10, y); u8g2.printf("Camera: OK (PID:%d)", s->id.PID);
-    } else {
-        u8g2.setCursor(10, y); u8g2.print("Camera: OFF");
-    }
+    u8g2.setCursor(4, startY + lineH);
+    u8g2.print(pageText);
     
-    y += 15;
-    u8g2.setCursor(10, y);
-    u8g2.printf("Heap: %d KB", ESP.getFreeHeap() / 1024);
-    
-    y += 15;
-    u8g2.setCursor(10, y);
-    u8g2.printf("PSRAM: %d KB", ESP.getPsramSize() / 1024);
-    
-    y += 15;
-    u8g2.setCursor(10, y);
-    u8g2.printf("Battery: %.2f V (%d%%)", getBatteryVoltage(), getBatteryPercent(getBatteryVoltage()));
-    
-    y += 15;
-    u8g2.setCursor(10, y);
-    u8g2.printf("Wi-Fi RSSI: %d dBm", WiFi.RSSI());
+    // Page indicator
+    u8g2.setFont(u8g2_font_5x8_t_cyrillic);
+    u8g2.setForegroundColor(COL_LIGHT_GRAY);
+    u8g2.setCursor(SCREEN_W - 40, SCREEN_H - 6);
+    u8g2.printf("%d/%d", aiCurrentPage + 1, aiTotalPages);
 }
 
-void drawRGBMenu() {
-    tft.fillScreen(COLOR_BLACK);
+// ============================================================
+// SETTINGS
+// ============================================================
+
+const char* settingsItems[] = {
+    "Персонализация",
+    "Wi-Fi, API и Загрузка",
+    "Стиль блокировки и обои",
+    "RGB подсветка",
+    "Эконом-режим",
+    "Диагностика"
+};
+
+void drawSettings() {
+    tft.fillScreen(COL_BLACK);
     drawStatusBar();
-    u8g2.setFont(u8g2_font_7x14B_t_cyrillic);
-    u8g2.setForegroundColor(COLOR_WHITE);
-    u8g2.setCursor(10, 40);
-    u8g2.print("RGB подсветка");
     
     u8g2.setFont(u8g2_font_6x13_t_cyrillic);
-    for (int i = 0; i < 11; i++) {
-        int y = 55 + i * 16;
-        uint16_t bg = (i == rgbIndex) ? 0x2C2C2E : COLOR_CARD_BG;
-        tft.fillRoundRect(10, y, 300, 15, 4, bg);
+    u8g2.setForegroundColor(colNeural);
+    u8g2.setCursor(4, STATUS_BAR_H + 16);
+    u8g2.print("Настройки");
+    
+    int startY = STATUS_BAR_H + 26;
+    int itemH = 30;
+    
+    for (int i = 0; i < 6; i++) {
+        int y = startY + i * (itemH + 4);
+        uint16_t col = (i == settingsIndex) ? colHighlight : COL_DARK_GRAY;
         
-        u8g2.setForegroundColor(COLOR_WHITE);
-        u8g2.setCursor(20, y + 12);
-        u8g2.print(rgbModes[i]);
+        tft.fillRoundRect(6, y, SCREEN_W - 12, itemH, 6, col);
+        
+        u8g2.setFont(u8g2_font_6x13_t_cyrillic);
+        u8g2.setForegroundColor(colText);
+        u8g2.setCursor(14, y + 20);
+        u8g2.print(settingsItems[i]);
     }
 }
 
-void drawLockSelector() {
-    tft.fillScreen(COLOR_BLACK);
+void drawSettingsPartial() {
+    int startY = STATUS_BAR_H + 26;
+    int itemH = 30;
+    
+    if (lastMenuIndex >= 0 && lastMenuIndex != settingsIndex && lastMenuIndex < 6) {
+        int yOld = startY + lastMenuIndex * (itemH + 4);
+        tft.fillRoundRect(6, yOld, SCREEN_W - 12, itemH, 6, COL_DARK_GRAY);
+        u8g2.setFont(u8g2_font_6x13_t_cyrillic);
+        u8g2.setForegroundColor(colText);
+        u8g2.setCursor(14, yOld + 20);
+        u8g2.print(settingsItems[lastMenuIndex]);
+    }
+    
+    int yNew = startY + settingsIndex * (itemH + 4);
+    tft.fillRoundRect(6, yNew, SCREEN_W - 12, itemH, 6, colHighlight);
+    u8g2.setFont(u8g2_font_6x13_t_cyrillic);
+    u8g2.setForegroundColor(colText);
+    u8g2.setCursor(14, yNew + 20);
+    u8g2.print(settingsItems[settingsIndex]);
+    
+    lastMenuIndex = settingsIndex;
+}
+
+void handleSettingsSelect() {
+    switch (settingsIndex) {
+        case 0: handleStateTransition(STATE_CUSTOMIZE); break;
+        case 1: handleStateTransition(STATE_WIFI_SETUP); break;
+        case 2: handleStateTransition(STATE_LOCK_STYLE); break;
+        case 3: handleStateTransition(STATE_RGB_MENU); break;
+        case 4: {
+            int8_t pwr = prefs.getInt("wifi_pwr", 15);
+            pwr = (pwr == 15) ? 11 : 15;
+            prefs.putInt("wifi_pwr", pwr);
+            WiFi.setTxPower((wifi_power_t)(pwr * 4));
+            showNotification("Мощность: " + String(pwr) + "dBm");
+            break;
+        }
+        case 5: handleStateTransition(STATE_DIAGNOSTICS); break;
+    }
+}
+
+// ============================================================
+// CUSTOMIZATION
+// ============================================================
+
+const char* customizeItems[] = {
+    "Цвет выделения",
+    "Цвет текста",
+    "Цвет Нейронки",
+    "Размер шрифта",
+    "Макет рабочего стола",
+    "Порядок разделов"
+};
+
+void drawCustomize() {
+    tft.fillScreen(COL_BLACK);
     drawStatusBar();
     
-    lockFiles.clear();
-    File root = SD_MMC.open("/lock screen");
-    if (root && root.isDirectory()) {
-        File file = root.openNextFile();
-        while(file) {
-            String name = file.name();
-            if (name.endsWith(".jpg") || name.endsWith(".mjpeg")) {
-                lockFiles.push_back(String(file.path()));
+    u8g2.setFont(u8g2_font_6x13_t_cyrillic);
+    u8g2.setForegroundColor(colNeural);
+    u8g2.setCursor(4, STATUS_BAR_H + 16);
+    u8g2.print("Персонализация");
+    
+    int startY = STATUS_BAR_H + 26;
+    int itemH = 30;
+    
+    for (int i = 0; i < 6; i++) {
+        int y = startY + i * (itemH + 4);
+        uint16_t col = (i == customizeIndex) ? colHighlight : COL_DARK_GRAY;
+        
+        tft.fillRoundRect(6, y, SCREEN_W - 12, itemH, 6, col);
+        
+        u8g2.setFont(u8g2_font_6x13_t_cyrillic);
+        u8g2.setForegroundColor(colText);
+        u8g2.setCursor(14, y + 20);
+        u8g2.print(customizeItems[i]);
+    }
+}
+
+void drawCustomizePartial() {
+    int startY = STATUS_BAR_H + 26;
+    int itemH = 30;
+    
+    if (lastMenuIndex >= 0 && lastMenuIndex != customizeIndex && lastMenuIndex < 6) {
+        int yOld = startY + lastMenuIndex * (itemH + 4);
+        tft.fillRoundRect(6, yOld, SCREEN_W - 12, itemH, 6, COL_DARK_GRAY);
+        u8g2.setFont(u8g2_font_6x13_t_cyrillic);
+        u8g2.setForegroundColor(colText);
+        u8g2.setCursor(14, yOld + 20);
+        u8g2.print(customizeItems[lastMenuIndex]);
+    }
+    
+    int yNew = startY + customizeIndex * (itemH + 4);
+    tft.fillRoundRect(6, yNew, SCREEN_W - 12, itemH, 6, colHighlight);
+    u8g2.setFont(u8g2_font_6x13_t_cyrillic);
+    u8g2.setForegroundColor(colText);
+    u8g2.setCursor(14, yNew + 20);
+    u8g2.print(customizeItems[customizeIndex]);
+    
+    lastMenuIndex = customizeIndex;
+}
+
+void handleCustomizeSelect() {
+    uint16_t highlightColors[] = {COL_CYAN, COL_ORANGE, COL_GREEN, COL_PURPLE, COL_RED, COL_WHITE};
+    uint16_t textColors[] = {COL_WHITE, COL_LIGHT_GRAY, COL_MINT, COL_YELLOW, COL_CYAN};
+    uint16_t neuralColors[] = {COL_ORANGE, COL_GOLD, COL_TEAL, COL_PINK, COL_GREEN};
+    
+    switch (customizeIndex) {
+        case 0: {
+            static int hIdx = 0;
+            hIdx = (hIdx + 1) % 6;
+            colHighlight = highlightColors[hIdx];
+            prefs.putInt("hl_color", hIdx);
+            break;
+        }
+        case 1: {
+            static int tIdx = 0;
+            tIdx = (tIdx + 1) % 5;
+            colText = textColors[tIdx];
+            prefs.putInt("txt_color", tIdx);
+            break;
+        }
+        case 2: {
+            static int nIdx = 0;
+            nIdx = (nIdx + 1) % 5;
+            colNeural = neuralColors[nIdx];
+            prefs.putInt("neu_color", nIdx);
+            break;
+        }
+        case 3:
+            fontSize = (fontSize + 1) % 3;
+            prefs.putInt("font_sz", fontSize);
+            break;
+        case 4:
+            desktopLayout = (DesktopLayout)((desktopLayout + 1) % 3);
+            prefs.putInt("layout", desktopLayout);
+            break;
+        case 5: {
+            uint8_t temp = sectionOrder[3];
+            for (int i = 3; i > 0; i--) sectionOrder[i] = sectionOrder[i-1];
+            sectionOrder[0] = temp;
+            for (int i = 0; i < 4; i++) {
+                String key = "sec_" + String(i);
+                prefs.putInt(key.c_str(), sectionOrder[i]);
             }
-            file = root.openNextFile();
+            break;
         }
     }
-    if (root) root.close();
-    
-    u8g2.setFont(u8g2_font_7x14B_t_cyrillic);
-    u8g2.setForegroundColor(COLOR_WHITE);
-    u8g2.setCursor(10, 40);
-    u8g2.print("Стиль блокировки");
-    
-    u8g2.setFont(u8g2_font_6x13_t_cyrillic);
-    int maxShow = 5;
-    int startIdx = 0;
-    if (lockFileIndex >= maxShow) startIdx = lockFileIndex - maxShow + 1;
-    
-    for (int i = 0; i < lockFiles.size() && i < maxShow; i++) {
-        int idx = startIdx + i;
-        if (idx >= lockFiles.size()) break;
-        int y = 60 + i * 30;
-        uint16_t bg = (idx == lockFileIndex) ? 0x2C2C2E : COLOR_CARD_BG;
-        tft.fillRoundRect(10, y, 300, 26, 8, bg);
-        
-        tft.fillRoundRect(15, y + 5, 16, 16, 4, COLOR_YELLOW);
-        
-        u8g2.setForegroundColor(COLOR_WHITE);
-        u8g2.setCursor(40, y + 18);
-        String fname = lockFiles[idx];
-        fname = fname.substring(fname.lastIndexOf('/') + 1);
-        u8g2.print(fname);
-    }
-    
-    if (lockFiles.empty()) {
-        u8g2.setCursor(20, 100);
-        u8g2.print("Папка /lock screen пуста");
-    }
+    savePreferences();
+    showNotification("Сохранено");
 }
 
-void setupAP() {
-    tft.fillScreen(COLOR_BLACK);
-    drawStatusBar();
-    u8g2.setFont(u8g2_font_7x14B_t_cyrillic);
-    u8g2.setForegroundColor(COLOR_WHITE);
-    u8g2.setCursor(10, 60);
-    u8g2.print("Точка доступа:");
-    u8g2.setCursor(10, 80);
-    u8g2.print("ESP32-AI-Setup");
-    u8g2.setCursor(10, 100);
-    u8g2.print("Пароль: 12345678");
-    u8g2.setCursor(10, 120);
-    u8g2.print("IP: 192.168.4.1");
+// ============================================================
+// WI-FI SETUP (Web Portal)
+// ============================================================
 
+void setupWiFiAP() {
+    WiFi.mode(WIFI_AP_STA);
     WiFi.softAP("ESP32-AI-Setup", "12345678");
     
-    server.on("/", []() {
-        String html = "<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'><style>"
-                      "body{background:#000;color:#fff;font-family:sans-serif;padding:20px;}"
-                      "input{width:90%;padding:10px;margin:5px 0;background:#222;color:#fff;border:1px solid #444;border-radius:8px;}"
-                      "input[type=submit]{background:#007AFF;border:none;cursor:pointer;}"
-                      "</style></head><body>"
-                      "<h2>Настройки ESP32</h2>"
-                      "<form action='/save' method='POST'>"
-                      "SSID Wi-Fi:<br><input name='ssid' value='" + prefs.getString("ssid", "") + "'><br>"
-                      "Пароль Wi-Fi:<br><input name='pass' type='password' value='" + prefs.getString("pass", "") + "'><br>"
-                      "URL API:<br><input name='apiurl' value='" + prefs.getString("apiurl", "https://openrouter.ai/api/v1/chat/completions") + "'><br>"
-                      "API-ключ:<br><input name='apikey' value='" + prefs.getString("apikey", "") + "'><br>"
-                      "Модель:<br><input name='model' value='" + prefs.getString("model", "google/gemma-4-31b-it:free") + "'><br><br>"
-                      "<input type='submit' value='Сохранить и Перезагрузить'>"
-                      "</form></body></html>";
+    server.on("/", HTTP_GET, []() {
+        String html = "<!DOCTYPE html><html><head><meta charset='UTF-8'>";
+        html += "<meta name='viewport' content='width=device-width,initial-scale=1'>";
+        html += "<title>ESP32-AI Setup</title>";
+        html += "<style>body{font-family:sans-serif;background:#1a1a2e;color:#eee;padding:20px;}";
+        html += "input,button{padding:10px;margin:5px 0;width:100%;border-radius:6px;border:none;box-sizing:border-box;}";
+        html += "button{background:#04FF;color:#000;font-weight:bold;cursor:pointer;}</style></head><body>";
+        html += "<h2>Настройка ESP32-AI</h2>";
+        html += "<form action='/save' method='POST'>";
+        html += "<h3>Wi-Fi</h3>";
+        html += "<input name='ssid' placeholder='SSID Wi-Fi' value='" + wifiSSID + "'>";
+        html += "<input name='pass' type='password' placeholder='Пароль Wi-Fi' value='" + wifiPass + "'>";
+        html += "<h3>API</h3>";
+        html += "<input name='key' placeholder='API Key' value='" + apiKey + "'>";
+        html += "<input name='model' placeholder='Модель' value='" + apiModel + "'>";
+        html += "<input name='url' placeholder='API URL' value='" + apiUrl + "'>";
+        html += "<button type='submit'>Сохранить</button></form>";
+        
+        html += "<h3>Загрузить заставку блокировки</h3>";
+        html += "<form action='/upload' method='POST' enctype='multipart/form-data'>";
+        html += "<input type='file' name='file' accept='.jpg,.mjpeg'>";
+        html += "<input type='hidden' name='type' value='lock'>";
+        html += "<button type='submit'>Загрузить заставку</button></form>";
+        
+        html += "<h3>Загрузить обои рабочего стола</h3>";
+        html += "<form action='/upload' method='POST' enctype='multipart/form-data'>";
+        html += "<input type='file' name='file' accept='.jpg'>";
+        html += "<input type='hidden' name='type' value='wall'>";
+        html += "<button type='submit'>Загрузить обои</button></form>";
+        
+        html += "<form action='/delete' method='POST'><button type='submit' style='background:#F800'>Удалить обои/заставку</button></form>";
+        html += "</body></html>";
         server.send(200, "text/html", html);
     });
     
     server.on("/save", HTTP_POST, []() {
-        if (server.hasArg("ssid") && server.arg("ssid") != "") prefs.putString("ssid", server.arg("ssid").c_str());
-        if (server.hasArg("pass") && server.arg("pass") != "") prefs.putString("pass", server.arg("pass").c_str());
-        if (server.hasArg("apiurl") && server.arg("apiurl") != "") prefs.putString("apiurl", server.arg("apiurl").c_str());
-        if (server.hasArg("apikey") && server.arg("apikey") != "") prefs.putString("apikey", server.arg("apikey").c_str());
-        if (server.hasArg("model") && server.arg("model") != "") prefs.putString("model", server.arg("model").c_str());
-        server.send(200, "text/html", "<meta http-equiv='refresh' content='2;url=/'>Сохранено! Перезагрузка...");
-        delay(1000);
+        wifiSSID = server.arg("ssid");
+        wifiPass = server.arg("pass");
+        apiKey = server.arg("key");
+        apiModel = server.arg("model");
+        apiUrl = server.arg("url");
+        
+        prefs.putString("wifi_ssid", wifiSSID);
+        prefs.putString("wifi_pass", wifiPass);
+        prefs.putString("api_key", apiKey);
+        prefs.putString("api_model", apiModel);
+        prefs.putString("api_url", apiUrl);
+        
+        if (wifiSSID.length() > 0) {
+            WiFi.begin(wifiSSID.c_str(), wifiPass.c_str());
+        }
+        
+        server.send(200, "text/html", "<html><head><meta charset='UTF-8'></head><body><h2>Сохранено!</h2><script>setTimeout(()=>location.href='/',2000)</script></body></html>");
+        delay(2000);
         ESP.restart();
     });
-    server.begin();
-}
-
-void handleUpShortPress() {
-    if (currentState == STATE_MAIN) { menuIndex = (menuIndex - 1 + 3) % 3; drawMainScreen(); }
-    else if (currentState == STATE_SETTINGS) { settingsIndex = (settingsIndex - 1 + 5) % 5; drawSettingsScreen(); }
-    else if (currentState == STATE_AI_CHAT) { chatScrollOffset++; drawAIChat(); }
-    else if (currentState == STATE_RGB_MENU) { rgbIndex = (rgbIndex - 1 + 11) % 11; drawRGBMenu(); }
-    else if (currentState == STATE_LOCK_SELECTOR) { if (lockFiles.size() > 0) { lockFileIndex = (lockFileIndex - 1 + lockFiles.size()) % lockFiles.size(); drawLockSelector(); } }
-}
-
-void handleUpHoldPress() {
-    if (currentState == STATE_CAMERA || currentState == STATE_AI_CHAT || currentState == STATE_SETTINGS) {
-        if (currentState == STATE_CAMERA) { esp_camera_deinit(); }
-        currentState = STATE_MAIN;
-        drawMainScreen();
-    } else if (currentState == STATE_AP_SETUP || currentState == STATE_LOCK_SELECTOR || currentState == STATE_RGB_MENU || currentState == STATE_DIAG) {
-        if (currentState == STATE_AP_SETUP) {
-            WiFi.softAPdisconnect(true);
-            server.stop();
-        }
-        currentState = STATE_SETTINGS;
-        drawSettingsScreen();
-    }
-}
-
-void handleMidShortPress() {
-    if (currentState == STATE_LOCK) { currentState = STATE_MAIN; drawMainScreen(); }
-    else if (currentState == STATE_MAIN) {
-        if (menuIndex == 0) { currentState = STATE_CAMERA; initCamera(FRAMESIZE_QVGA); }
-        else if (menuIndex == 1) { currentState = STATE_AI_CHAT; aiResponse = "Сделайте фото в Камере"; drawAIChat(); }
-        else if (menuIndex == 2) { currentState = STATE_SETTINGS; drawSettingsScreen(); }
-    } else if (currentState == STATE_CAMERA) {
-        esp_camera_deinit();
-        if (initCamera(FRAMESIZE_SVGA)) {
-            delay(200);
-            camera_fb_t * fb = esp_camera_fb_get();
-            if (fb) {
-                char path[64];
-                sprintf(path, "/history/photo_%d.jpg", photoCounter++);
-                File f = SD_MMC.open(path, FILE_WRITE);
-                if(f) { f.write(fb->buf, fb->len); f.close(); }
-                esp_camera_fb_return(fb);
-                
-                esp_camera_deinit(); 
-                currentState = STATE_AI_CHAT;
-                aiResponse = "Обработка...";
-                drawAIChat();
-                sendPhotoToAI(path);
-            } else {
-                esp_camera_deinit();
-                currentState = STATE_MAIN;
-                drawMainScreen();
-            }
-        } else {
-            currentState = STATE_MAIN;
-            drawMainScreen();
-        }
-    } else if (currentState == STATE_SETTINGS) {
-        if (settingsIndex == 0) { currentState = STATE_AP_SETUP; setupAP(); }
-        else if (settingsIndex == 1) { currentState = STATE_LOCK_SELECTOR; lockFileIndex = 0; drawLockSelector(); }
-        else if (settingsIndex == 2) { currentState = STATE_RGB_MENU; rgbIndex = activeRgbIndex; drawRGBMenu(); }
-        else if (settingsIndex == 3) { ecoMode = !ecoMode; prefs.putBool("eco", ecoMode); drawSettingsScreen(); }
-        else if (settingsIndex == 4) { currentState = STATE_DIAG; diagStartTime = millis(); lastDiagUpdate = 0; drawDiagnostics(); }
-    } else if (currentState == STATE_RGB_MENU) {
-        activeRgbIndex = rgbIndex;
-        prefs.putInt("rgbMode", activeRgbIndex);
-    } else if (currentState == STATE_LOCK_SELECTOR) {
-        if (lockFiles.size() > 0 && lockFileIndex < lockFiles.size()) {
-            strcpy(lockScreenFile, lockFiles[lockFileIndex].c_str());
-            prefs.putString("lockscreen", lockScreenFile);
-            lockScreenIsMjpeg = String(lockScreenFile).endsWith(".mjpeg");
-            currentState = STATE_SETTINGS;
-            drawSettingsScreen();
-        }
-    }
-}
-
-void handleDownShortPress() {
-    if (currentState == STATE_MAIN) { menuIndex = (menuIndex + 1) % 3; drawMainScreen(); }
-    else if (currentState == STATE_SETTINGS) { settingsIndex = (settingsIndex + 1) % 5; drawSettingsScreen(); }
-    else if (currentState == STATE_AI_CHAT) { if(chatScrollOffset > 0) chatScrollOffset--; drawAIChat(); }
-    else if (currentState == STATE_RGB_MENU) { rgbIndex = (rgbIndex + 1) % 11; drawRGBMenu(); }
-    else if (currentState == STATE_LOCK_SELECTOR) { if (lockFiles.size() > 0) { lockFileIndex = (lockFileIndex + 1) % lockFiles.size(); drawLockSelector(); } }
-}
-
-void handleButtons() {
-    bool up = !digitalRead(BTN_UP);
-    bool mid = !digitalRead(BTN_MID);
-    bool down = !digitalRead(BTN_DOWN);
-
-    if (up && !btnUpState) {
-        btnUpState = true;
-        btnUpPressTime = millis();
-        btnUpHoldHandled = false;
-    } else if (!up && btnUpState) {
-        btnUpState = false;
-        if (!btnUpHoldHandled && (millis() - btnUpPressTime < 300)) {
-            handleUpShortPress();
-        }
-    } else if (up && btnUpState && !btnUpHoldHandled) {
-        if (millis() - btnUpPressTime > 700) {
-            handleUpHoldPress();
-            btnUpHoldHandled = true;
-        }
-    }
-
-    if (mid && !btnMidState) {
-        btnMidState = true;
-        btnMidPressTime = millis();
-    } else if (!mid && btnMidState) {
-        btnMidState = false;
-        if (millis() - btnMidPressTime < 300) {
-            handleMidShortPress();
-        }
-    }
-
-    if (down && !btnDownState) {
-        btnDownState = true;
-        btnDownPressTime = millis();
-    } else if (!down && btnDownState) {
-        btnDownState = false;
-        if (millis() - btnDownPressTime < 300) {
-            handleDownShortPress();
-        }
-    }
-}
-
-void sendPhotoToAI(const char* path) {
-    if (!wifiConnected) { aiResponse = "Нет соединения с Wi-Fi"; drawAIChat(); return; }
     
-    File f = SD_MMC.open(path);
-    if(!f) { aiResponse = "Ошибка чтения фото"; drawAIChat(); return; }
-    
-    size_t size = f.size();
-    uint8_t* buffer = (uint8_t*)ps_malloc(size);
-    if (!buffer) { f.close(); aiResponse = "Ошибка памяти"; drawAIChat(); return; }
-    f.read(buffer, size);
-    f.close();
-    
-    size_t out_len = 0;
-    mbedtls_base64_encode(NULL, 0, &out_len, buffer, size);
-    uint8_t* encoded = (uint8_t*)ps_malloc(out_len);
-    if (!encoded) { free(buffer); aiResponse = "Ошибка памяти"; drawAIChat(); return; }
-    mbedtls_base64_encode(encoded, out_len, &out_len, buffer, size);
-    free(buffer);
-    
-    String b64 = "data:image/jpeg;base64," + String((char*)encoded);
-    free(encoded);
-    
-    WiFiClientSecure client;
-    client.setInsecure();
-    HTTPClient http;
-    
-    http.begin(client, apiUrl);
-    http.addHeader("Content-Type", "application/json");
-    http.addHeader("Authorization", "Bearer " + apiKey);
-    
-    String payload;
-    payload.reserve(b64.length() + 512);
-    payload += "{\"model\":\"" + model + "\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Реши задачу с фото кратко и по шагам на русском языке.\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"" + b64 + "\"}}]}]}";
-    
-    int httpCode = http.POST(payload);
-    if (httpCode == HTTP_CODE_OK || httpCode == 200) {
-        String response = http.getString();
-        DynamicJsonDocument doc(8192); 
-        DeserializationError error = deserializeJson(doc, response);
-        if (!error) {
-            aiResponse = doc["choices"][0]["message"]["content"].as<String>();
-            
-            File logFile = SD_MMC.open("/history/response.txt", FILE_APPEND);
-            if(logFile) {
-                logFile.println("---");
-                logFile.println(aiResponse);
-                logFile.close();
-            }
-        } else {
-            aiResponse = "Ошибка парсинга JSON";
-        }
-    } else {
-        aiResponse = "Ошибка API: " + String(httpCode);
-    }
-    http.end();
-    drawAIChat();
-}
-
-void applyRGBMode(int mode) {
-    uint32_t t = millis();
-    switch (mode) {
-        case 0: neopixelWrite(RGB_PIN, 0, 0, 0); break;
-        case 1: neopixelWrite(RGB_PIN, 255, 255, 255); break;
-        case 2: neopixelWrite(RGB_PIN, 255, 0, 0); break;
-        case 3: neopixelWrite(RGB_PIN, 0, 255, 0); break;
-        case 4: neopixelWrite(RGB_PIN, 0, 0, 255); break;
-        case 5: neopixelWrite(RGB_PIN, 255, 255, 0); break;
-        case 6: neopixelWrite(RGB_PIN, 255, 0, 255); break;
-        case 7: neopixelWrite(RGB_PIN, 0, 255, 255); break;
-        case 8: { // Rainbow
-            float r = sin(0.002 * t + 0) * 127 + 128;
-            float g = sin(0.002 * t + 2.094) * 127 + 128; 
-            float b = sin(0.002 * t + 4.188) * 127 + 128; 
-            neopixelWrite(RGB_PIN, (uint8_t)r, (uint8_t)g, (uint8_t)b);
-            break;
-        }
-                case 9: { // Полицейский стробоскоп (красно-синие вспышки)
-            uint32_t phase = t % 1000; // Полный цикл 1 секунда (1000 мс)
-            bool flash = ((phase % 125) < 60); // 4 быстрых импульса за каждые 500 мс
-            if (phase < 500) {
-                neopixelWrite(RGB_PIN, flash ? 255 : 0, 0, 0); // Серия красных вспышек
-            } else {
-                neopixelWrite(RGB_PIN, 0, 0, flash ? 255 : 0); // Серия синих вспышек
-            }
-            break;
-        }
-        case 10: { // Breathing
-            float breath = abs(sin(0.003 * t) * 255);
-            neopixelWrite(RGB_PIN, (uint8_t)breath, (uint8_t)breath, (uint8_t)breath);
-            break;
-        }
-    }
-}
-
-void setup() {
-    Serial.begin(115200);
-    esp_brownout_disable();
-
-    pinMode(BTN_GND, OUTPUT); digitalWrite(BTN_GND, LOW);
-    pinMode(BTN_UP, INPUT_PULLUP);
-    pinMode(BTN_MID, INPUT_PULLUP);
-    pinMode(BTN_DOWN, INPUT_PULLUP);
-
-    hspi.begin(46, -1, 45, 21);
-    tft.init(240, 320);
-    tft.invertDisplay(true);
-    tft.setRotation(1);
-    tft.fillScreen(COLOR_BLACK);
-
-    TJpgDec.setSwapBytes(true);
-    TJpgDec.setCallback(tft_output);
-
-    u8g2.begin(tft);
-    
-    prefs.begin("my-app", false);
-    ssid = prefs.getString("ssid", "");
-    pass = prefs.getString("pass", "");
-    apiUrl = prefs.getString("apiurl", "https://openrouter.ai/api/v1/chat/completions");
-    apiKey = prefs.getString("apikey", "");
-    model = prefs.getString("model", "google/gemma-4-31b-it:free");
-    ecoMode = prefs.getBool("eco", false);
-    activeRgbIndex = prefs.getInt("rgbMode", 0);
-    
-    String savedLock = prefs.getString("lockscreen", "");
-    if (savedLock != "") strcpy(lockScreenFile, savedLock.c_str());
-
-    sdCardAvailable = initSD();
-    if (!sdCardAvailable) {
-        u8g2.setFont(u8g2_font_6x13_t_cyrillic);
-        u8g2.setForegroundColor(COLOR_RED);
-        u8g2.setCursor(10, 120);
-        u8g2.print("SD Card Error");
-    }
-
-    if (ssid != "") {
-        WiFi.setSleep(false);
-        WiFi.setTxPower(ecoMode ? WIFI_POWER_11dBm : WIFI_POWER_15dBm);
-        WiFi.begin(ssid.c_str(), pass.c_str());
+    server.on("/upload", HTTP_POST, []() {
+        server.send(200, "text/html", "<html><head><meta charset='UTF-8'></head><body><h2>Загружено!</h2><script>setTimeout(()=>location.href='/',2000)</script></body></html>");
+    }, []() {
+        HTTPUpload& upload = server.upload();
+        static String fileType = "";
+        static String fileName = "";
         
-        unsigned long startWifi = millis();
-        while (WiFi.status() != WL_CONNECTED && millis() - startWifi < 15000) {
-            delay(500);
+        if (upload.status == UPLOAD_FILE_START) {
+            fileType = server.arg("type");
+            fileName = upload.filename;
+            Serial.printf("Upload start: %s type=%s\n", fileName.c_str(), fileType.c_str());
+        } else if (upload.status == UPLOAD_FILE_WRITE) {
+            String path = "/upload.tmp";
+            File f = LittleFS.open(path, FILE_APPEND);
+            if (f) {
+                f.write(upload.buf, upload.currentSize);
+                f.close();
+            }
+        } else if (upload.status == UPLOAD_FILE_END) {
+            String tmpPath = "/upload.tmp";
+            String finalPath;
+            
+            if (fileType == "lock") {
+                // Check extension
+                if (fileName.endsWith(".mjpeg") || fileName.endsWith(".MJPEG")) {
+                    finalPath = "/lock.mjpeg";
+                } else {
+                    finalPath = "/lock.jpg";
+                }
+            } else {
+                finalPath = "/wall.jpg";
+            }
+            
+            LittleFS.remove(finalPath);
+            LittleFS.rename(tmpPath, finalPath);
+            loadImagesFromLittleFS();
+            Serial.printf("Saved to: %s\n", finalPath.c_str());
         }
-        wifiConnected = (WiFi.status() == WL_CONNECTED);
-    }
-
-    if (wifiConnected) {
-        configTime(3 * 3600, 0, "pool.ntp.org");
-    }
-
-    drawLockScreen();
+    });
+    
+    server.on("/delete", HTTP_POST, []() {
+        LittleFS.remove("/lock.jpg");
+        LittleFS.remove("/lock.mjpeg");
+        LittleFS.remove("/wall.jpg");
+        hasLockScreen = false;
+        hasWallpaper = false;
+        server.send(200, "text/html", "<html><head><meta charset='UTF-8'></head><body><h2>Удалено!</h2><script>setTimeout(()=>location.href='/',2000)</script></body></html>");
+    });
+    
+    server.begin();
+    apMode = true;
 }
 
-void loop() {
-    applyRGBMode(activeRgbIndex);
+void drawWiFiSetup() {
+    tft.fillScreen(COL_BLACK);
+    drawStatusBar();
+    
+    u8g2.setFont(u8g2_font_6x13_t_cyrillic);
+    u8g2.setForegroundColor(colNeural);
+    u8g2.setCursor(4, STATUS_BAR_H + 16);
+    u8g2.print("Wi-Fi и API");
+    
+    u8g2.setFont(u8g2_font_6x12_t_cyrillic);
+    u8g2.setForegroundColor(colText);
+    int y = STATUS_BAR_H + 34;
+    
+    u8g2.setCursor(4, y); u8g2.print("Точка доступа:"); y += 14;
+    u8g2.setCursor(4, y); u8g2.print("ESP32-AI-Setup"); y += 14;
+    u8g2.setCursor(4, y); u8g2.print("Пароль: 12345678"); y += 14;
+    u8g2.setCursor(4, y); u8g2.print("Адрес: 192.168.4.1"); y += 20;
+    
+    u8g2.setCursor(4, y);
+    u8g2.print("SSID: " + (wifiSSID.length() > 0 ? wifiSSID : "(не задан)"));
+    y += 14;
+    u8g2.setCursor(4, y);
+    String modelShort = apiModel.length() > 25 ? apiModel.substring(0, 25) + "..." : apiModel;
+    u8g2.print("Модель: " + modelShort);
+}
 
-    if (currentState == STATE_LOCK && lockScreenIsMjpeg && strlen(lockScreenFile) > 0) {
-        File mjpegFile = SD_MMC.open(lockScreenFile);
-        if (mjpegFile) {
-            while (currentState == STATE_LOCK) {
-                mjpegFile.seek(0);
-                while (currentState == STATE_LOCK) {
-                    while (mjpegFile.available()) {
-                        if (mjpegFile.read() == 0xFF && mjpegFile.peek() == 0xD8) break;
-                    }
-                    if (!mjpegFile.available()) break;
-                    
-                    size_t capacity = 65536;
-                    uint8_t* buf = (uint8_t*)ps_malloc(capacity);
-                    size_t len = 2;
-                    buf[0] = 0xFF; buf[1] = 0xD8;
-                    
-                    while (mjpegFile.available()) {
-                        if (len >= capacity - 2) {
-                            capacity += 32768;
-                            buf = (uint8_t*)ps_realloc(buf, capacity);
-                        }
-                        uint8_t b = mjpegFile.read();
-                        buf[len++] = b;
-                        if (b == 0xD9 && buf[len-2] == 0xFF) break;
-                    }
-                    if (len > 2) {
-                        TJpgDec.drawJpg(0, 0, buf, len);
-                    }
-                    free(buf);
-                    
-                    handleButtons();
-                    if (currentState != STATE_LOCK) break;
+// ============================================================
+// LOCK STYLE
+// ============================================================
+
+void drawLockStyle() {
+    tft.fillScreen(COL_BLACK);
+    drawStatusBar();
+    
+    u8g2.setFont(u8g2_font_6x13_t_cyrillic);
+    u8g2.setForegroundColor(colNeural);
+    u8g2.setCursor(4, STATUS_BAR_H + 16);
+    u8g2.print("Стиль блокировки");
+    
+    int y = STATUS_BAR_H + 36;
+    u8g2.setFont(u8g2_font_6x12_t_cyrillic);
+    u8g2.setForegroundColor(colText);
+    
+    if (!hasLockScreen && !hasWallpaper) {
+        drawNotification("Загрузите через 192.168.4.1");
+        return;
+    }
+    
+    u8g2.setCursor(4, y);
+    u8g2.print(hasLockScreen ? "Заставка: загружена" : "Заставка: нет"); y += 14;
+    u8g2.setCursor(4, y);
+    u8g2.print(hasWallpaper ? "Обои: загружены" : "Обои: нет"); y += 20;
+    u8g2.setCursor(4, y);
+    u8g2.print("СРЕДНЯЯ: предпросмотр");
+}
+
+// ============================================================
+// RGB MENU (with scrolling)
+// ============================================================
+
+const char* rgbMainItems[] = {
+    "Выкл", "Белый фонарик", "Красный", "Зелёный", "Синий",
+    "Жёлтый", "Фиолетовый", "Бирюзовый", "Плавная радуга", "Дыхание", "Стробоскопы >"
+};
+
+const char* rgbStrobeItems[] = {
+    "Полиция Классика", "ДПС Двойной", "Скорая помощь", "Спецсигнал ФСО",
+    "Белый Клубный", "Огненный Импульс", "Неоновый Киберпанк",
+    "Янтарный Маяк", "Матрица", "Радужный Строб"
+};
+
+void drawRGBMenu() {
+    tft.fillScreen(COL_BLACK);
+    drawStatusBar();
+    
+    u8g2.setFont(u8g2_font_6x13_t_cyrillic);
+    u8g2.setForegroundColor(colNeural);
+    u8g2.setCursor(4, STATUS_BAR_H + 16);
+    u8g2.print("RGB подсветка");
+    
+    int startY = STATUS_BAR_H + 26;
+    int itemH = 20;
+    int gap = 3;
+    int tabOffset = 18;
+    int visibleCount = 8;  // 8 items visible at a time
+    
+    int totalItems = strobeExpanded ? 21 : 11;
+    
+    // Adjust scroll offset to keep selection visible
+    if (rgbIndex < rgbScrollOffset) {
+        rgbScrollOffset = rgbIndex;
+    }
+    if (rgbIndex >= rgbScrollOffset + visibleCount) {
+        rgbScrollOffset = rgbIndex - visibleCount + 1;
+    }
+    if (rgbScrollOffset < 0) rgbScrollOffset = 0;
+    if (rgbScrollOffset > totalItems - visibleCount) {
+        rgbScrollOffset = totalItems - visibleCount;
+    }
+    
+    // Draw visible items
+    for (int i = 0; i < visibleCount; i++) {
+        int idx = rgbScrollOffset + i;
+        if (idx >= totalItems) break;
+        
+        int y = startY + i * (itemH + gap);
+        uint16_t col = (idx == rgbIndex) ? colHighlight : COL_DARK_GRAY;
+        
+        if (idx < 11) {
+            // Main item
+            tft.fillRoundRect(6, y, SCREEN_W - 12, itemH, 4, col);
+            u8g2.setFont(u8g2_font_6x12_t_cyrillic);
+            u8g2.setForegroundColor(colText);
+            u8g2.setCursor(12, y + 14);
+            u8g2.print(rgbMainItems[idx]);
+        } else {
+            // Strobe sub-item (indented)
+            int subIdx = idx - 11;
+            tft.fillRoundRect(6 + tabOffset, y, SCREEN_W - 12 - tabOffset, itemH, 4, col);
+            u8g2.setFont(u8g2_font_5x8_t_cyrillic);
+            u8g2.setForegroundColor(colText);
+            u8g2.setCursor(12 + tabOffset, y + 14);
+            u8g2.print(rgbStrobeItems[subIdx]);
+        }
+    }
+    
+    // Scroll indicators
+    if (rgbScrollOffset > 0) {
+        u8g2.setFont(u8g2_font_5x8_t_cyrillic);
+        u8g2.setForegroundColor(COL_LIGHT_GRAY);
+        u8g2.setCursor(SCREEN_W - 20, startY - 10);
+        u8g2.print("^");
+    }
+    if (rgbScrollOffset + visibleCount < totalItems) {
+        u8g2.setFont(u8g2_font_5x8_t_cyrillic);
+        u8g2.setForegroundColor(COL_LIGHT_GRAY);
+        u8g2.setCursor(SCREEN_W - 20, startY + visibleCount * (itemH + gap));
+        u8g2.print("v");
+    }
+}
+
+void drawRGBMenuPartial() {
+    drawRGBMenu();  // Full redraw with scroll - simpler and glitch-free
+}
+
+void handleRGBSelect() {
+    if (!strobeExpanded) {
+        if (rgbIndex == 10) {
+            strobeExpanded = true;
+            drawRGBMenu();
+            return;
+        }
+        currentRGB = (RGBMode)rgbIndex;
+    } else {
+        if (rgbIndex < 11) {
+            if (rgbIndex == 10) {
+                strobeExpanded = false;
+                drawRGBMenu();
+                return;
+            }
+            currentRGB = (RGBMode)rgbIndex;
+        } else {
+            currentRGB = (RGBMode)rgbIndex;
+        }
+    }
+    rgbStep = 0;
+    showNotification("Режим RGB");
+}
+
+void updateRGB() {
+    unsigned long now = millis();
+    if (now - lastRGBUpdate < 30) return;
+    lastRGBUpdate = now;
+    
+    uint8_t r = 0, g = 0, b = 0;
+    
+    switch (currentRGB) {
+        case RGB_OFF: break;
+        case RGB_WHITE: r = g = b = 128; break;
+        case RGB_RED: r = 128; break;
+        case RGB_GREEN: g = 128; break;
+        case RGB_BLUE: b = 128; break;
+        case RGB_YELLOW: r = 128; g = 128; break;
+        case RGB_PURPLE: r = 128; b = 128; break;
+        case RGB_TEAL: g = 64; b = 128; break;
+        case RGB_RAINBOW: {
+            uint8_t hue = (now / 20) % 256;
+            uint8_t region = hue / 43;
+            uint8_t rem = (hue - region * 43) * 6;
+            switch (region) {
+                case 0: r = 128; g = rem * 3; break;
+                case 1: r = 128 - rem * 3; g = 128; break;
+                case 2: g = 128; b = rem * 3; break;
+                case 3: g = 128 - rem * 3; b = 128; break;
+                case 4: r = rem * 3; b = 128; break;
+                default: r = 128; b = 128 - rem * 3; break;
+            }
+            break;
+        }
+        case RGB_BREATHE: {
+            uint8_t bright = (sin(now / 500.0) + 1) * 64;
+            r = g = b = bright;
+            break;
+        }
+        case RGB_STROBE_POLICE: {
+            uint8_t phase = (now / 125) % 8;
+            if (phase < 4) r = 255;
+            else b = 255;
+            break;
+        }
+        case RGB_STROBE_DPS: {
+            uint8_t phase = (now / 100) % 6;
+            if (phase < 2) r = 255;
+            else if (phase >= 4) b = 255;
+            break;
+        }
+        case RGB_STROBE_AMBULANCE: {
+            uint8_t phase = (now / 80) % 6;
+            if (phase < 3) { b = 255; if (phase % 2) g = 128; }
+            break;
+        }
+        case RGB_STROBE_FSO: {
+            uint8_t speed = 50 + (now / 2000) % 50;
+            uint8_t phase = (now / speed) % 4;
+            if (phase < 2) r = 255;
+            else b = 255;
+            break;
+        }
+        case RGB_STROBE_CLUB:
+            if ((now / 25) % 2) r = g = b = 255;
+            break;
+        case RGB_STROBE_FIRE:
+            if ((now / 60) % 3 == 0) { r = 255; g = 80; }
+            break;
+        case RGB_STROBE_CYBER: {
+            uint8_t phase = (now / 50) % 2;
+            if (phase) { r = 128; b = 128; }
+            else { g = 128; b = 128; }
+            break;
+        }
+        case RGB_STROBE_BEACON: {
+            uint8_t phase = (now / 80) % 4;
+            if (phase < 2) { r = 255; g = 200; }
+            break;
+        }
+        case RGB_STROBE_MATRIX:
+            if ((now / 40) % 3 == 0) g = 255;
+            break;
+        case RGB_STROBE_RAINBOW: {
+            if ((now / 50) % 2) {
+                uint8_t hue = (now / 30) % 256;
+                uint8_t region = hue / 43;
+                uint8_t rem = (hue - region * 43) * 6;
+                switch (region) {
+                    case 0: r = 255; g = rem * 6; break;
+                    case 1: r = 255 - rem * 6; g = 255; break;
+                    case 2: g = 255; b = rem * 6; break;
+                    case 3: g = 255 - rem * 6; b = 255; break;
+                    case 4: r = rem * 6; b = 255; break;
+                    default: r = 255; b = 255 - rem * 6; break;
                 }
             }
-            mjpegFile.close();
+            break;
         }
+        default: break;
     }
+    
+    neopixelWrite(NEO_PIN, r, g, b);
+}
 
-    if (currentState == STATE_CAMERA) {
-        camera_fb_t * fb = esp_camera_fb_get();
-        if (fb) {
-            if (fb->format == PIXFORMAT_JPEG) {
-                TJpgDec.drawJpg(0, 0, fb->buf, fb->len);
-            }
-            esp_camera_fb_return(fb);
-            
-            tft.drawRect(140, 100, 40, 40, COLOR_GREEN);
-            tft.drawFastHLine(150, 120, 20, COLOR_GREEN);
-            tft.drawFastVLine(160, 110, 20, COLOR_GREEN);
-            
-            tft.fillRect(0, 220, 320, 20, COLOR_BLACK); 
-            u8g2.setFont(u8g2_font_6x13_t_cyrillic);
-            u8g2.setForegroundColor(COLOR_WHITE);
-            u8g2.setCursor(10, 235);
-            u8g2.print("Ср:Фото | Удерж.Вверх:Назад");
+// ============================================================
+// DIAGNOSTICS
+// ============================================================
+
+void drawDiagnostics() {
+    tft.fillScreen(COL_BLACK);
+    drawStatusBar();
+    
+    u8g2.setFont(u8g2_font_6x13_t_cyrillic);
+    u8g2.setForegroundColor(colNeural);
+    u8g2.setCursor(4, STATUS_BAR_H + 16);
+    u8g2.print("Диагностика");
+    
+    u8g2.setFont(u8g2_font_6x12_t_cyrillic);
+    u8g2.setForegroundColor(colText);
+    int y = STATUS_BAR_H + 36;
+    
+    size_t total = LittleFS.totalBytes();
+    size_t used = LittleFS.usedBytes();
+    u8g2.setCursor(4, y);
+    u8g2.printf("LittleFS: %.1f/%.1f MB", used / 1048576.0, total / 1048576.0);
+    y += 14;
+    
+    sensor_t *s = esp_camera_sensor_get();
+    u8g2.setCursor(4, y);
+    u8g2.print("Camera: ");
+    u8g2.print(s ? "OK" : "N/A");
+    y += 14;
+    
+    uint32_t freePSRAM = ESP.getFreePsram();
+    u8g2.setCursor(4, y);
+    u8g2.printf("PSRAM free: %d KB", freePSRAM / 1024);
+    y += 14;
+    
+    u8g2.setCursor(4, y);
+    u8g2.printf("Heap: %d KB", ESP.getFreeHeap() / 1024);
+    y += 14;
+    
+    u8g2.setCursor(4, y);
+    u8g2.printf("Wi-Fi RSSI: %d dBm", WiFi.RSSI());
+    y += 20;
+    
+    u8g2.setCursor(4, y);
+    u8g2.print("Buttons:");
+    y += 14;
+    u8g2.setCursor(4, y);
+    u8g2.printf("UP=%s MID=%s DN=%s",
+        digitalRead(BTN_UP) == LOW ? "X" : ".",
+        digitalRead(BTN_MID) == LOW ? "X" : ".",
+        digitalRead(BTN_DOWN) == LOW ? "X" : ".");
+}
+
+// ============================================================
+// GAMES MENU
+// ============================================================
+
+const char* gameItems[] = {"Змейка", "Flappy Bird", "Пинг-Понг"};
+
+void drawGamesMenu() {
+    tft.fillScreen(COL_BLACK);
+    drawStatusBar();
+    
+    u8g2.setFont(u8g2_font_6x13_t_cyrillic);
+    u8g2.setForegroundColor(colNeural);
+    u8g2.setCursor(4, STATUS_BAR_H + 16);
+    u8g2.print("Игры");
+    
+    int startY = STATUS_BAR_H + 30;
+    int itemH = 36;
+    
+    for (int i = 0; i < 3; i++) {
+        int y = startY + i * (itemH + 8);
+        uint16_t col = (i == gameIndex) ? colHighlight : COL_DARK_GRAY;
+        tft.fillRoundRect(10, y, SCREEN_W - 20, itemH, 6, col);
+        
+        u8g2.setFont(u8g2_font_6x13_t_cyrillic);
+        u8g2.setForegroundColor(colText);
+        u8g2.setCursor(20, y + 24);
+        u8g2.print(gameItems[i]);
+    }
+}
+
+void drawGamesMenuPartial() {
+    int startY = STATUS_BAR_H + 30;
+    int itemH = 36;
+    
+    if (lastMenuIndex >= 0 && lastMenuIndex != gameIndex && lastMenuIndex < 3) {
+        int yOld = startY + lastMenuIndex * (itemH + 8);
+        tft.fillRoundRect(10, yOld, SCREEN_W - 20, itemH, 6, COL_DARK_GRAY);
+        u8g2.setFont(u8g2_font_6x13_t_cyrillic);
+        u8g2.setForegroundColor(colText);
+        u8g2.setCursor(20, yOld + 24);
+        u8g2.print(gameItems[lastMenuIndex]);
+    }
+    
+    int yNew = startY + gameIndex * (itemH + 8);
+    tft.fillRoundRect(10, yNew, SCREEN_W - 20, itemH, 6, colHighlight);
+    u8g2.setFont(u8g2_font_6x13_t_cyrillic);
+    u8g2.setForegroundColor(colText);
+    u8g2.setCursor(20, yNew + 24);
+    u8g2.print(gameItems[gameIndex]);
+    
+    lastMenuIndex = gameIndex;
+}
+
+void handleGameSelect() {
+    switch (gameIndex) {
+        case 0: handleStateTransition(STATE_SNAKE); break;
+        case 1: handleStateTransition(STATE_FLAPPY); break;
+        case 2: handleStateTransition(STATE_PONG); break;
+    }
+}
+
+// ============================================================
+// SNAKE GAME
+// ============================================================
+
+void initSnake() {
+    snakeLen = 3;
+    snakeDir = 0;
+    snakeScore = 0;
+    snakeGameOver = false;
+    for (int i = 0; i < 3; i++) {
+        snakeX[i] = 5 - i;
+        snakeY[i] = 7;
+    }
+    placeFood();
+}
+
+void placeFood() {
+    foodX = random(0, SNAKE_GRID_W);
+    foodY = random(1, SNAKE_GRID_H);
+}
+
+void updateSnake() {
+    int newX = snakeX[0];
+    int newY = snakeY[0];
+    
+    switch (snakeDir) {
+        case 0: newX++; break;
+        case 1: newY++; break;
+        case 2: newX--; break;
+        case 3: newY--; break;
+    }
+    
+    if (newX < 0 || newX >= SNAKE_GRID_W || newY < 1 || newY >= SNAKE_GRID_H) {
+        snakeGameOver = true;
+        return;
+    }
+    
+    for (int i = 0; i < snakeLen; i++) {
+        if (snakeX[i] == newX && snakeY[i] == newY) {
+            snakeGameOver = true;
+            return;
         }
     }
     
-    if (currentState == STATE_DIAG) {
-        bool up = !digitalRead(BTN_UP);
-        bool mid = !digitalRead(BTN_MID);
-        bool down = !digitalRead(BTN_DOWN);
+    for (int i = snakeLen - 1; i > 0; i--) {
+        snakeX[i] = snakeX[i-1];
+        snakeY[i] = snakeY[i-1];
+    }
+    snakeX[0] = newX;
+    snakeY[0] = newY;
+    
+    if (newX == foodX && newY == foodY) {
+        snakeLen++;
+        snakeScore += 10;
+        placeFood();
+    }
+    
+    drawSnake();
+}
+
+void drawSnake() {
+    tft.fillScreen(COL_BLACK);
+    drawStatusBar();
+    
+    tft.fillCircle(foodX * SNAKE_CELL_SIZE + 8, foodY * SNAKE_CELL_SIZE + 8 + STATUS_BAR_H, 5, COL_RED);
+    
+    for (int i = 0; i < snakeLen; i++) {
+        uint16_t col = (i == 0) ? COL_GREEN : COL_TEAL;
+        tft.fillRect(snakeX[i] * SNAKE_CELL_SIZE, snakeY[i] * SNAKE_CELL_SIZE + STATUS_BAR_H, SNAKE_CELL_SIZE - 1, SNAKE_CELL_SIZE - 1, col);
+    }
+    
+    u8g2.setFont(u8g2_font_6x12_t_cyrillic);
+    u8g2.setForegroundColor(COL_WHITE);
+    u8g2.setCursor(SCREEN_W - 50, STATUS_BAR_H + 12);
+    u8g2.printf("%d", snakeScore);
+    
+    if (snakeGameOver) {
+        u8g2.setFont(u8g2_font_8x13_t_cyrillic);
+        u8g2.setForegroundColor(COL_RED);
+        u8g2.setCursor(100, 130);
+        u8g2.print("GAME OVER");
+    }
+}
+
+// ============================================================
+// FLAPPY BIRD
+// ============================================================
+
+void initFlappy() {
+    birdY = 120.0f;
+    birdVel = 0.0f;
+    pipeX[0] = 320;
+    pipeX[1] = 480;
+    pipeGap[0] = random(60, 140);
+    pipeGap[1] = random(60, 140);
+    flappyScore = 0;
+    flappyGameOver = false;
+}
+
+void updateFlappy() {
+    birdVel += 0.3f;
+    birdY += birdVel;
+    
+    for (int i = 0; i < 2; i++) {
+        pipeX[i] -= 3;
+        if (pipeX[i] < -40) {
+            pipeX[i] = 320;
+            pipeGap[i] = random(60, 140);
+            flappyScore++;
+        }
         
-        if (millis() - lastDiagUpdate > 300 || up != lastBtnUpStateDiag || mid != lastBtnMidStateDiag || down != lastBtnDownStateDiag) {
-            lastDiagUpdate = millis();
-            lastBtnUpStateDiag = up;
-            lastBtnMidStateDiag = mid;
-            lastBtnDownStateDiag = down;
-            drawDiagnostics();
+        if (birdY > SCREEN_H - 10 || birdY < STATUS_BAR_H + 10) {
+            flappyGameOver = true;
+        }
+        
+        int bx = 60;
+        if (bx > pipeX[i] - 10 && bx < pipeX[i] + 30) {
+            if (birdY < pipeGap[i] || birdY > pipeGap[i] + 60) {
+                flappyGameOver = true;
+            }
         }
     }
+    
+    drawFlappy();
+}
 
-    if (currentState == STATE_AP_SETUP) {
-        server.handleClient();
+void drawFlappy() {
+    tft.fillScreen(COL_BLACK);
+    drawStatusBar();
+    
+    tft.fillCircle(60, (int)birdY, 8, COL_YELLOW);
+    
+    for (int i = 0; i < 2; i++) {
+        tft.fillRect(pipeX[i], STATUS_BAR_H, 30, pipeGap[i] - STATUS_BAR_H, COL_GREEN);
+        tft.fillRect(pipeX[i], pipeGap[i] + 60, 30, SCREEN_H - pipeGap[i] - 60, COL_GREEN);
     }
+    
+    tft.fillRect(0, SCREEN_H - 5, SCREEN_W, 5, COL_GREEN);
+    
+    u8g2.setFont(u8g2_font_6x12_t_cyrillic);
+    u8g2.setForegroundColor(COL_WHITE);
+    u8g2.setCursor(SCREEN_W - 40, STATUS_BAR_H + 12);
+    u8g2.printf("%d", flappyScore);
+    
+    if (flappyGameOver) {
+        u8g2.setFont(u8g2_font_8x13_t_cyrillic);
+        u8g2.setForegroundColor(COL_RED);
+        u8g2.setCursor(100, 130);
+        u8g2.print("GAME OVER");
+    }
+}
 
-    handleButtons();
-    delay(10);
+// ============================================================
+// PONG
+// ============================================================
+
+void initPong() {
+    paddleY = 100;
+    aiPaddleY = 100;
+    ballX = 160;
+    ballY = 120;
+    ballVX = 2.5f;
+    ballVY = 1.5f;
+    playerScore = 0;
+    aiScore = 0;
+    pongGameOver = false;
+}
+
+void updatePong() {
+    ballX += ballVX;
+    ballY += ballVY;
+    
+    if (ballY <= STATUS_BAR_H + 5 || ballY >= SCREEN_H - 5) {
+        ballVY = -ballVY;
+    }
+    
+    if (aiPaddleY + 20 < ballY) aiPaddleY += 2;
+    else if (aiPaddleY + 20 > ballY) aiPaddleY -= 2;
+    
+    if (ballX <= 20 && ballY >= paddleY && ballY <= paddleY + 40) {
+        ballVX = -ballVX;
+    }
+    
+    if (ballX >= SCREEN_W - 20 && ballY >= aiPaddleY && ballY <= aiPaddleY + 40) {
+        ballVX = -ballVX;
+    }
+    
+    if (ballX < 0) {
+        aiScore++;
+        ballX = 160; ballY = 120;
+        ballVX = 2.5f;
+    }
+    if (ballX > SCREEN_W) {
+        playerScore++;
+        ballX = 160; ballY = 120;
+        ballVX = -2.5f;
+    }
+    
+    if (playerScore >= 5 || aiScore >= 5) {
+        pongGameOver = true;
+    }
+    
+    drawPong();
+}
+
+void drawPong() {
+    tft.fillScreen(COL_BLACK);
+    drawStatusBar();
+    
+    for (int i = STATUS_BAR_H; i < SCREEN_H; i += 10) {
+        tft.fillRect(SCREEN_W / 2 - 1, i, 2, 5, COL_WHITE);
+    }
+    
+    tft.fillRect(10, paddleY, 6, 40, COL_CYAN);
+    tft.fillRect(SCREEN_W - 16, aiPaddleY, 6, 40, COL_RED);
+    
+    tft.fillCircle((int)ballX, (int)ballY, 4, COL_WHITE);
+    
+    u8g2.setFont(u8g2_font_8x13_t_cyrillic);
+    u8g2.setForegroundColor(COL_WHITE);
+    u8g2.setCursor(SCREEN_W / 2 - 30, STATUS_BAR_H + 16);
+    u8g2.printf("%d : %d", playerScore, aiScore);
+    
+    if (pongGameOver) {
+        u8g2.setFont(u8g2_font_8x13_t_cyrillic);
+        u8g2.setForegroundColor(playerScore >= 5 ? COL_GREEN : COL_RED);
+        u8g2.setCursor(110, 130);
+        u8g2.print(playerScore >= 5 ? "ПОБЕДА!" : "ПРОИГРЫШ");
+    }
+}
+
+// ============================================================
+// LITTLEFS & PREFERENCES
+// ============================================================
+
+void loadImagesFromLittleFS() {
+    // Lock screen - check mjpeg first, then jpg
+    hasLockScreen = false;
+    isMjpeg = false;
+    
+    if (LittleFS.exists("/lock.mjpeg")) {
+        File f = LittleFS.open("/lock.mjpeg", "r");
+        if (f) {
+            lockScreenLen = f.size();
+            if (lockScreenBuf) free(lockScreenBuf);
+            lockScreenBuf = (uint8_t*)ps_malloc(lockScreenLen);
+            if (lockScreenBuf) {
+                f.read(lockScreenBuf, lockScreenLen);
+                hasLockScreen = true;
+                isMjpeg = true;
+            }
+            f.close();
+        }
+    } else if (LittleFS.exists("/lock.jpg")) {
+        File f = LittleFS.open("/lock.jpg", "r");
+        if (f) {
+            lockScreenLen = f.size();
+            if (lockScreenBuf) free(lockScreenBuf);
+            lockScreenBuf = (uint8_t*)ps_malloc(lockScreenLen);
+            if (lockScreenBuf) {
+                f.read(lockScreenBuf, lockScreenLen);
+                hasLockScreen = true;
+                isMjpeg = false;
+            }
+            f.close();
+        }
+    }
+    
+    // Wallpaper
+    hasWallpaper = false;
+    if (LittleFS.exists("/wall.jpg")) {
+        File f = LittleFS.open("/wall.jpg", "r");
+        if (f) {
+            wallpaperLen = f.size();
+            if (wallpaperBuf) free(wallpaperBuf);
+            wallpaperBuf = (uint8_t*)ps_malloc(wallpaperLen);
+            if (wallpaperBuf) {
+                f.read(wallpaperBuf, wallpaperLen);
+                hasWallpaper = true;
+            }
+            f.close();
+        }
+    }
+}
+
+void loadPreferences() {
+    prefs.begin("settings", false);
+    
+    wifiSSID = prefs.getString("wifi_ssid", "");
+    wifiPass = prefs.getString("wifi_pass", "");
+    apiKey = prefs.getString("api_key", "");
+    apiModel = prefs.getString("api_model", "google/gemma-4-31b-it:free");
+    apiUrl = prefs.getString("api_url", "https://openrouter.ai/api/v1/chat/completions");
+    
+    int hlIdx = prefs.getInt("hl_color", 0);
+    uint16_t highlightColors[] = {COL_CYAN, COL_ORANGE, COL_GREEN, COL_PURPLE, COL_RED, COL_WHITE};
+    colHighlight = highlightColors[hlIdx];
+    
+    int tIdx = prefs.getInt("txt_color", 0);
+    uint16_t textColors[] = {COL_WHITE, COL_LIGHT_GRAY, COL_MINT, COL_YELLOW, COL_CYAN};
+    colText = textColors[tIdx];
+    
+    int nIdx = prefs.getInt("neu_color", 0);
+    uint16_t neuralColors[] = {COL_ORANGE, COL_GOLD, COL_TEAL, COL_PINK, COL_GREEN};
+    colNeural = neuralColors[nIdx];
+    
+    fontSize = prefs.getInt("font_sz", 1);
+    desktopLayout = (DesktopLayout)prefs.getInt("layout", 0);
+    
+    for (int i = 0; i < 4; i++) {
+        String key = "sec_" + String(i);
+        sectionOrder[i] = prefs.getInt(key.c_str(), i);
+    }
+    
+    prefs.end();
+}
+
+void savePreferences() {
+    prefs.begin("settings", false);
+    prefs.putString("wifi_ssid", wifiSSID);
+    prefs.putString("wifi_pass", wifiPass);
+    prefs.putString("api_key", apiKey);
+    prefs.putString("api_model", apiModel);
+    prefs.putString("api_url", apiUrl);
+    prefs.end();
+}
+
+// ============================================================
+// NOTIFICATIONS
+// ============================================================
+
+void showNotification(String text) {
+    notificationText = text;
+    notifStartTime = millis();
+    notifActive = true;
+    drawNotification(text);
+}
+
+void drawNotification(String text) {
+    int w = text.length() * 7 + 20;
+    if (w > SCREEN_W - 20) w = SCREEN_W - 20;
+    int x = (SCREEN_W - w) / 2;
+    int y = STATUS_BAR_H + 2;
+    
+    tft.fillRoundRect(x, y, w, 24, 8, colHighlight);
+    u8g2.setFont(u8g2_font_6x12_t_cyrillic);
+    u8g2.setForegroundColor(COL_BLACK);
+    int16_t tw = text.length() * 6;
+    u8g2.setCursor(x + (w - tw) / 2, y + 16);
+    u8g2.print(text);
 }
