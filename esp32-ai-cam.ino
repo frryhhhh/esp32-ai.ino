@@ -425,14 +425,25 @@ void loop() {
     
     // State-specific updates
     switch (currentState) {
-        case STATE_LOCK_SCREEN:
-            if (isMjpeg && hasLockScreen) {
+                case STATE_LOCK_SCREEN:
+            if (isMjpeg && hasLockScreen && lockScreenBuf && lockScreenLen > 4) {
                 if (millis() - lastFrameTime > 50) {
-                    TJpgDec.drawJpg(0, 0, lockScreenBuf, lockScreenLen);
+                    static uint32_t mjpegPos = 0;
+                    if (mjpegPos + 4 >= lockScreenLen) mjpegPos = 0;
+                    while (mjpegPos + 2 < lockScreenLen && !(lockScreenBuf[mjpegPos] == 0xFF && lockScreenBuf[mjpegPos + 1] == 0xD8)) {
+                        mjpegPos++;
+                    }
+                    if (mjpegPos + 2 < lockScreenLen) {
+                        TJpgDec.drawJpg(0, 0, lockScreenBuf + mjpegPos, lockScreenLen - mjpegPos);
+                        mjpegPos += 2;
+                    } else {
+                        mjpegPos = 0;
+                    }
                     lastFrameTime = millis();
                 }
             }
             break;
+
         case STATE_CAMERA:
             cameraStreamLoop();
             break;
@@ -1058,28 +1069,15 @@ void sendToAI() {
     }
     b64_buf[b64_len] = '\0';
     
-    // Build JSON payload
-    StaticJsonDocument<4096> payload;
-    payload["model"] = apiModel;
-    JsonArray messages = payload.createNestedArray("messages");
-    JsonObject msg = messages.createNestedObject();
-    msg["role"] = "user";
-    JsonArray content = msg.createNestedArray("content");
-    
-    JsonObject textPart = content.createNestedObject();
-    textPart["type"] = "text";
-    textPart["text"] = "Реши задачу с фото кратко и по шагам на русском языке.";
-    
-    JsonObject imagePart = content.createNestedObject();
-    imagePart["type"] = "image_url";
-    JsonObject imageUrl = imagePart.createNestedObject("image_url");
-    String dataUrl = "data:image/jpeg;base64," + String((char*)b64_buf);
-    imageUrl["url"] = dataUrl;
-    
+        // Build JSON payload
+    String jsonPayload = "{\"model\":\"" + apiModel + "\","
+        "\"messages\":[{\"role\":\"user\",\"content\":["
+        "{\"type\":\"text\",\"text\":\"Реши задачу с фото кратко и по шагам на русском языке.\"},"
+        "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/jpeg;base64,";
+    jsonPayload += (char*)b64_buf;
+    jsonPayload += "\"}}]}]}";
     free(b64_buf);
-    
-    String jsonPayload;
-    serializeJson(payload, jsonPayload);
+
     
     // Send request
     WiFiClientSecure client;
