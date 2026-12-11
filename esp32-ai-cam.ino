@@ -28,6 +28,7 @@
 // Brownout disable
 #include "soc/soc.h"
 #include "soc/rtc_cntl_reg.h"
+#include "esp_private/brownout.h"
 
 // ============================================================
 // PIN DEFINITIONS (USER EXACT)
@@ -319,10 +320,10 @@ void updatePong();
 
 void setup() {
     // Disable brownout detector FIRST
-    WRITE_PERI_REG(RTC_CNTL_BROWN_OUT_REG, 0);
+    esp_brownout_disable();
     
     Serial.begin(115200);
-    delay(500);
+    delay(1000);
     
     // Button pins
     pinMode(BTN_UP, INPUT_PULLUP);
