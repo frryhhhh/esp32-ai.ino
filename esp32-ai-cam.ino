@@ -1,8 +1,7 @@
 /*
- * ESP32-S3-WROOM-1 N16R8 CAM — AI Camera Device v3 (HyperOS style)
- * Double-buffered GFXcanvas16 in 8MB OPI PSRAM
- * 60 FPS smooth rendering, zero flicker
- * Vector icons, proper prefs, on-demand AP
+ * ESP32-S3-WROOM-1 N16R8 CAM — AI Camera Device v4
+ * Accordion Personalization, AI Keyboard, Bottle Flip, Auto-repeat
+ * GFXcanvas16 double-buffer in 8MB OPI PSRAM
  */
 
 #include <Arduino.h>
@@ -29,7 +28,7 @@
 #include "esp_private/brownout.h"
 
 // ============================================================
-// PIN DEFINITIONS
+// PINS
 // ============================================================
 #define TFT_SCLK  46
 #define TFT_MOSI  45
@@ -63,7 +62,7 @@
 #define CAM_PIN_PCLK    13
 
 // ============================================================
-// CONSTANTS & COLORS (RGB565)
+// CONSTANTS
 // ============================================================
 #define SCREEN_W        320
 #define SCREEN_H        240
@@ -71,6 +70,7 @@
 #define SPI_SPEED       40000000
 #define HOLD_THRESHOLD  500
 #define TOTAL_PIXELS    (SCREEN_W * SCREEN_H)
+#define TAB_INDENT      18
 
 #define COL_BLACK       0x0000
 #define COL_WHITE       0xFFFF
@@ -97,7 +97,7 @@ enum AppState {
     STATE_LOCK_SCREEN, STATE_DESKTOP, STATE_CAMERA, STATE_AI_CHAT,
     STATE_SETTINGS, STATE_CUSTOMIZE, STATE_WIFI_SETUP, STATE_LOCK_STYLE,
     STATE_RGB_MENU, STATE_DIAGNOSTICS, STATE_GAMES_MENU,
-    STATE_SNAKE, STATE_FLAPPY, STATE_PONG
+    STATE_SNAKE, STATE_FLAPPY, STATE_PONG, STATE_BOTTLE
 };
 
 enum DesktopLayout { LAYOUT_VERTICAL, LAYOUT_CENTERED, LAYOUT_GRID };
@@ -105,7 +105,7 @@ enum DesktopLayout { LAYOUT_VERTICAL, LAYOUT_CENTERED, LAYOUT_GRID };
 enum RGBMode {
     RGB_OFF, RGB_WHITE, RGB_RED, RGB_GREEN, RGB_BLUE, RGB_YELLOW,
     RGB_PURPLE, RGB_TEAL, RGB_RAINBOW, RGB_BREATHE, RGB_STROBE_MENU,
-    RGB_STROBE_POLICE, RGB_STROBE_DPS, RGB_STROBE_AMBULANCE,
+    RGB_STROBE_IMPULSE, RGB_STROBE_POLICE, RGB_STROBE_DPS, RGB_STROBE_AMBULANCE,
     RGB_STROBE_FSO, RGB_STROBE_CLUB, RGB_STROBE_FIRE,
     RGB_STROBE_CYBER, RGB_STROBE_BEACON, RGB_STROBE_MATRIX, RGB_STROBE_RAINBOW
 };
@@ -115,7 +115,7 @@ enum RGBMode {
 // ============================================================
 SPIClass hspi(HSPI);
 Adafruit_ST7789 tft = Adafruit_ST7789(&hspi, TFT_CS, TFT_DC, TFT_RST);
-GFXcanvas16 canvas(SCREEN_W, SCREEN_H);  // 153600 bytes in PSRAM
+GFXcanvas16 canvas(SCREEN_W, SCREEN_H);
 U8G2_FOR_ADAFRUIT_GFX u8g2;
 WebServer server(80);
 Preferences prefs;
@@ -128,7 +128,6 @@ AppState previousState = STATE_LOCK_SCREEN;
 
 char timeStr[6] = "00:00";
 unsigned long lastTimeUpdate = 0;
-bool ntpSynced = false;
 
 float batteryVoltage = 4.2;
 int batteryPercent = 100;
@@ -150,15 +149,16 @@ bool strobeExpanded = false;
 
 int menuIndex = 0;
 int settingsIndex = 0;
-int customizeIndex = 0;
 int rgbIndex = 0, rgbScrollOffset = 0;
 int gameIndex = 0;
 int lastMenuIndex = -1;
 
-String notificationText = "";
-unsigned long notifStartTime = 0;
-bool notifActive = false;
-int notifSlideY = -30;
+// Auto-repeat
+unsigned long lastAutoRepeat = 0;
+unsigned long btnDownTime[3] = {0, 0, 0};
+bool btnHeld[3] = {false, false, false};
+bool btnPressed[3] = {false, false, false};
+int btnState[3] = {HIGH, HIGH, HIGH};
 
 RGBMode currentRGB = RGB_OFF;
 unsigned long lastRGBUpdate = 0;
@@ -170,6 +170,14 @@ uint8_t* aiPhotoBuf = nullptr;
 uint32_t aiPhotoLen = 0;
 int aiTotalPages = 1, aiCurrentPage = 0;
 
+// AI Keyboard state
+bool aiBarFocus = false;
+bool aiKeyboardActive = false;
+int aiBarSelection = 0;
+int aiKeyboardType = 0; // 0=calc, 1=letters
+int kbCursor = 0;
+String aiInputText = "";
+
 uint8_t* lockScreenBuf = nullptr;
 uint32_t lockScreenLen = 0;
 uint8_t* wallpaperBuf = nullptr;
@@ -177,11 +185,13 @@ uint32_t wallpaperLen = 0;
 bool hasLockScreen = false, hasWallpaper = false;
 bool isMjpeg = false;
 unsigned long lastFrameTime = 0;
+uint32_t mjpegFrameOffset = 0;
+uint32_t mjpegNextFrameOffset = 0;
 
-unsigned long btnDownTime[3] = {0, 0, 0};
-bool btnHeld[3] = {false, false, false};
-bool btnPressed[3] = {false, false, false};
-int btnState[3] = {HIGH, HIGH, HIGH};
+// Personalization accordion
+int custIndex = 0;
+int custExpandedIdx = -1;
+int custSubIdx = 0;
 
 // Games
 #define SNAKE_GRID_W 20
@@ -204,16 +214,31 @@ int playerScore = 0, aiScore = 0;
 bool pongGameOver = false;
 unsigned long lastPongUpdate = 0;
 
+// Bottle Flip
+float bottleX, bottleY, bottleVX, bottleVY;
+float bottleAngle, bottleAngVel;
+bool bottleFlying = false;
+bool bottleGameOver = false;
+int bottleScore = 0;
+int throwPower = 10;
+int currentPlatform = 0;
+int cameraOffsetX = 0;
+#define NUM_PLATFORMS 5
+int platX[NUM_PLATFORMS], platY[NUM_PLATFORMS], platW[NUM_PLATFORMS];
+unsigned long lastBottleUpdate = 0;
+
 // ============================================================
 // FORWARD DECLARATIONS
 // ============================================================
 void pushCanvas();
+void setUIFont();
 void drawStatusBar();
 void drawLockScreen();
 void drawDesktop();
 void drawCamera();
 void drawAIChat();
 void drawAIChatPage();
+void drawAIKeyboard();
 void drawSettings();
 void drawCustomize();
 void drawWiFiSetup();
@@ -224,36 +249,41 @@ void drawGamesMenu();
 void drawSnake();
 void drawFlappy();
 void drawPong();
+void drawBottle();
 
 void initCamera();
 void deinitCamera();
 void takePhoto();
 void sendToAI();
+void sendTextToAI(String text);
 void cameraStreamLoop();
+void findNextMjpegFrame();
+void drawMjpegFrame();
 
 void handleButtons();
 void handleShortPress(int btn);
 void handleLongPress(int btn);
+void handleMidLongRelease(unsigned long duration);
 void handleStateTransition(AppState newState);
 void handleSettingsSelect();
 void handleCustomizeSelect();
+void handleCustomizeSubSelect();
 void handleRGBSelect();
 void handleGameSelect();
-void showNotification(String text);
-void drawNotification(String text);
+void handleKeyInput();
+void sendRequestToAPI(String jsonPayload);
+int getSubItemCount(int idx);
 void updateRGB();
 void redrawCurrentState();
 
 bool tft_output(int16_t x, int16_t y, uint16_t w, uint16_t h, uint16_t* bitmap);
 void loadImagesFromLittleFS();
 void setupWiFiAP();
-void stopWiFiAP();
 void connectToSavedWiFi();
 
 void savePreferences();
 void loadPreferences();
 
-// Icons
 void drawIconCamera(int cx, int cy, uint16_t color);
 void drawIconNeural(int cx, int cy, uint16_t color);
 void drawIconSettings(int cx, int cy, uint16_t color);
@@ -268,13 +298,16 @@ void initFlappy();
 void updateFlappy();
 void initPong();
 void updatePong();
+void initBottle();
+void updateBottle();
+void launchBottle();
+void drawBottleSprite(float x, float y, float angle);
 
 // ============================================================
 // SETUP
 // ============================================================
 void setup() {
-    esp_brownout_disable();
-
+    esp_brownout_disable();   
     Serial.begin(115200);
     delay(1000);
 
@@ -295,7 +328,7 @@ void setup() {
     tft.init(240, 320);
     tft.setSPISpeed(SPI_SPEED);
     tft.invertDisplay(true);
-    tft.setRotation(3);
+    tft.setRotation(1);
     tft.fillScreen(COL_BLACK);
 
     u8g2.begin(canvas);
@@ -303,7 +336,7 @@ void setup() {
     u8g2.setFontDirection(0);
 
     TJpgDec.setJpgScale(1);
-    TJpgDec.setSwapBytes(false);  // canvas is little-endian
+    TJpgDec.setSwapBytes(false);
     TJpgDec.setCallback(tft_output);
 
     loadPreferences();
@@ -313,14 +346,12 @@ void setup() {
     }
     loadImagesFromLittleFS();
 
-    // Connect to saved Wi-Fi first
     connectToSavedWiFi();
 
     if (wifiConnected) {
         configTime(3 * 3600, 0, "pool.ntp.org", "time.nist.gov");
     }
 
-    // Start AP only if no Wi-Fi configured (first boot)
     if (wifiSSID.length() == 0) {
         setupWiFiAP();
     }
@@ -337,15 +368,22 @@ void loop() {
     handleButtons();
 
     if (millis() - lastTimeUpdate > 10000) {
-        updateStatusBar();
+        struct tm timeinfo;
+        if (getLocalTime(&timeinfo, 50)) {
+            sprintf(timeStr, "%02d:%02d", timeinfo.tm_hour, timeinfo.tm_min);
+        }
+        wifiConnected = (WiFi.status() == WL_CONNECTED);
+        if (currentState != STATE_LOCK_SCREEN && currentState != STATE_CAMERA) {
+            drawStatusBar();
+            pushCanvas();
+        }
         lastTimeUpdate = millis();
     }
 
     int raw = analogRead(BAT_PIN);
     batteryVoltage = (raw / 4095.0) * 3.3 * 2.0;
-    if (batteryVoltage < 2.0) {
-        batteryPercent = 100;
-    } else {
+    if (batteryVoltage < 2.0) batteryPercent = 100;
+    else {
         batteryPercent = map((int)(batteryVoltage * 100), 300, 420, 0, 100);
         if (batteryPercent > 100) batteryPercent = 100;
         if (batteryPercent < 0) batteryPercent = 0;
@@ -356,8 +394,8 @@ void loop() {
     switch (currentState) {
         case STATE_LOCK_SCREEN:
             if (isMjpeg && hasLockScreen && millis() - lastFrameTime > 50) {
-                // Decode MJPEG frames from buffer would require streaming
-                // For static lock image, already drawn
+                drawMjpegFrame();
+                pushCanvas();
                 lastFrameTime = millis();
             }
             break;
@@ -382,46 +420,44 @@ void loop() {
                 lastPongUpdate = millis();
             }
             break;
-        default:
+        case STATE_BOTTLE:
+            if (bottleFlying && !bottleGameOver && millis() - lastBottleUpdate > 16) {
+                updateBottle();
+                lastBottleUpdate = millis();
+            }
             break;
-    }
-
-    // Notification slide animation
-    if (notifActive) {
-        if (notifSlideY < 4) {
-            notifSlideY += 2;
-            redrawCurrentState();
-        } else if (millis() - notifStartTime > 2500) {
-            notifActive = false;
-            notifSlideY = -30;
-            redrawCurrentState();
-        }
+        default: break;
     }
 
     if (apMode) server.handleClient();
-
     delay(1);
 }
 
 // ============================================================
-// PUSH CANVAS (double-buffer flush via DMA path)
+// PUSH CANVAS
 // ============================================================
 void pushCanvas() {
     tft.startWrite();
     tft.setAddrWindow(0, 0, SCREEN_W, SCREEN_H);
-    // writePixels(data, len, block, bigEndian) - false = swap needed
     tft.writePixels(canvas.getBuffer(), TOTAL_PIXELS, true, false);
     tft.endWrite();
 }
 
 bool tft_output(int16_t x, int16_t y, uint16_t w, uint16_t h, uint16_t* bitmap) {
-    // Used by TJpgDec - draw directly into canvas
     canvas.drawRGBBitmap(x, y, bitmap, w, h);
     return 1;
 }
 
+void setUIFont() {
+    switch (fontSize) {
+        case 0: u8g2.setFont(u8g2_font_6x12_t_cyrillic); break;
+        case 1: u8g2.setFont(u8g2_font_6x13_t_cyrillic); break;
+        case 2: u8g2.setFont(u8g2_font_8x13_t_cyrillic); break;
+    }
+}
+
 // ============================================================
-// BUTTON HANDLING
+// BUTTON HANDLING (with auto-repeat)
 // ============================================================
 void handleButtons() {
     int pins[3] = {BTN_UP, BTN_MID, BTN_DOWN};
@@ -435,15 +471,52 @@ void handleButtons() {
         } else if (reading == HIGH && btnState[i] == LOW) {
             btnState[i] = HIGH;
             unsigned long pressDuration = millis() - btnDownTime[i];
-            if (pressDuration < HOLD_THRESHOLD && btnPressed[i]) handleShortPress(i);
+            if (pressDuration < HOLD_THRESHOLD && btnPressed[i]) {
+                handleShortPress(i);
+            } else if (btnHeld[i]) {
+                if (i == 1) handleMidLongRelease(pressDuration);
+            }
             btnPressed[i] = false;
             btnHeld[i] = false;
         } else if (reading == LOW && btnState[i] == LOW) {
-            if (!btnHeld[i] && millis() - btnDownTime[i] >= HOLD_THRESHOLD) {
+            unsigned long held = millis() - btnDownTime[i];
+            if (!btnHeld[i] && held >= HOLD_THRESHOLD) {
                 btnHeld[i] = true;
-                handleLongPress(i);
+                if (i == 1 && currentState != STATE_AI_CHAT) {
+                    handleLongPress(i);
+                }
+            }
+            // Auto-repeat for UP/DOWN
+            if ((i == 0 || i == 2) && held > 350) {
+                if (millis() - lastAutoRepeat > 120) {
+                    lastAutoRepeat = millis();
+                    handleShortPress(i);
+                }
             }
         }
+    }
+}
+
+void handleMidLongRelease(unsigned long duration) {
+    if (currentState == STATE_AI_CHAT) {
+        if (duration >= 1500) {
+            aiBarFocus = true;
+            aiKeyboardActive = false;
+            aiBarSelection = 0;
+            drawAIChat();
+            pushCanvas();
+        } else if (duration >= 500) {
+            aiBarFocus = false;
+            aiKeyboardActive = false;
+            handleStateTransition(STATE_DESKTOP);
+        }
+    } else if (currentState == STATE_CUSTOMIZE && custExpandedIdx >= 0) {
+        custExpandedIdx = -1;
+        custSubIdx = 0;
+        drawCustomize();
+        pushCanvas();
+    } else {
+        handleLongPress(1);
     }
 }
 
@@ -453,12 +526,12 @@ void handleShortPress(int btn) {
             if (btn == 1) handleStateTransition(STATE_DESKTOP);
             break;
         case STATE_DESKTOP:
-            if (btn == 0 && menuIndex > 0) { lastMenuIndex = menuIndex; menuIndex--; drawDesktop(); pushCanvas(); }
-            else if (btn == 2 && menuIndex < 3) { lastMenuIndex = menuIndex; menuIndex++; drawDesktop(); pushCanvas(); }
+            if (btn == 0 && menuIndex > 0) { menuIndex--; drawDesktop(); pushCanvas(); }
+            else if (btn == 2 && menuIndex < 3) { menuIndex++; drawDesktop(); pushCanvas(); }
             else if (btn == 1) {
                 int sec = sectionOrder[menuIndex];
                 if (sec == 0) handleStateTransition(STATE_CAMERA);
-                else if (sec == 1) handleStateTransition(STATE_CAMERA); // photo->AI
+                else if (sec == 1) handleStateTransition(STATE_CAMERA);
                 else if (sec == 2) handleStateTransition(STATE_SETTINGS);
                 else if (sec == 3) handleStateTransition(STATE_GAMES_MENU);
             }
@@ -472,29 +545,64 @@ void handleShortPress(int btn) {
             }
             break;
         case STATE_AI_CHAT:
-            if (btn == 0 && aiCurrentPage > 0) { aiCurrentPage--; drawAIChat(); pushCanvas(); }
-            else if (btn == 2 && aiCurrentPage < aiTotalPages - 1) { aiCurrentPage++; drawAIChat(); pushCanvas(); }
+            if (aiBarFocus) {
+                if (btn == 0 || btn == 2) {
+                    aiBarSelection = (aiBarSelection == 0) ? 1 : 0;
+                    drawAIChat();
+                    pushCanvas();
+                } else if (btn == 1) {
+                    aiBarFocus = false;
+                    aiKeyboardActive = true;
+                    aiKeyboardType = aiBarSelection;
+                    kbCursor = 0;
+                    aiInputText = "";
+                    drawAIChat();
+                    pushCanvas();
+                }
+            } else if (aiKeyboardActive) {
+                int totalKeys = (aiKeyboardType == 0) ? 20 : 36;
+                if (btn == 0) { kbCursor--; if (kbCursor < 0) kbCursor = totalKeys - 1; drawAIKeyboard(); pushCanvas(); }
+                else if (btn == 2) { kbCursor++; if (kbCursor >= totalKeys) kbCursor = 0; drawAIKeyboard(); pushCanvas(); }
+                else if (btn == 1) {
+                    handleKeyInput();
+                }
+            } else {
+                if (btn == 0 && aiCurrentPage > 0) { aiCurrentPage--; drawAIChat(); pushCanvas(); }
+                else if (btn == 2 && aiCurrentPage < aiTotalPages - 1) { aiCurrentPage++; drawAIChat(); pushCanvas(); }
+            }
             break;
         case STATE_SETTINGS:
-            if (btn == 0 && settingsIndex > 0) { lastMenuIndex = settingsIndex; settingsIndex--; drawSettings(); pushCanvas(); }
-            else if (btn == 2 && settingsIndex < 5) { lastMenuIndex = settingsIndex; settingsIndex++; drawSettings(); pushCanvas(); }
+            if (btn == 0 && settingsIndex > 0) { settingsIndex--; drawSettings(); pushCanvas(); }
+            else if (btn == 2 && settingsIndex < 5) { settingsIndex++; drawSettings(); pushCanvas(); }
             else if (btn == 1) handleSettingsSelect();
             break;
         case STATE_CUSTOMIZE:
-            if (btn == 0 && customizeIndex > 0) { lastMenuIndex = customizeIndex; customizeIndex--; drawCustomize(); pushCanvas(); }
-            else if (btn == 2 && customizeIndex < 5) { lastMenuIndex = customizeIndex; customizeIndex++; drawCustomize(); pushCanvas(); }
-            else if (btn == 1) handleCustomizeSelect();
+            if (custExpandedIdx >= 0) {
+                int subCount = getSubItemCount(custExpandedIdx);
+                if (btn == 0) { custSubIdx--; if (custSubIdx < 0) custSubIdx = subCount - 1; drawCustomize(); pushCanvas(); }
+                else if (btn == 2) { custSubIdx++; if (custSubIdx >= subCount) custSubIdx = 0; drawCustomize(); pushCanvas(); }
+                else if (btn == 1) handleCustomizeSubSelect();
+            } else {
+                if (btn == 0 && custIndex > 0) { custIndex--; drawCustomize(); pushCanvas(); }
+                else if (btn == 2 && custIndex < 5) { custIndex++; drawCustomize(); pushCanvas(); }
+                else if (btn == 1) {
+                    custExpandedIdx = custIndex;
+                    custSubIdx = 0;
+                    drawCustomize();
+                    pushCanvas();
+                }
+            }
             break;
         case STATE_RGB_MENU: {
-            int totalItems = strobeExpanded ? 21 : 11;
+            int totalItems = strobeExpanded ? 22 : 11;
             if (btn == 0 && rgbIndex > 0) { rgbIndex--; drawRGBMenu(); pushCanvas(); }
             else if (btn == 2 && rgbIndex < totalItems - 1) { rgbIndex++; drawRGBMenu(); pushCanvas(); }
             else if (btn == 1) handleRGBSelect();
             break;
         }
         case STATE_GAMES_MENU:
-            if (btn == 0 && gameIndex > 0) { lastMenuIndex = gameIndex; gameIndex--; drawGamesMenu(); pushCanvas(); }
-            else if (btn == 2 && gameIndex < 2) { lastMenuIndex = gameIndex; gameIndex++; drawGamesMenu(); pushCanvas(); }
+            if (btn == 0 && gameIndex > 0) { gameIndex--; drawGamesMenu(); pushCanvas(); }
+            else if (btn == 2 && gameIndex < 3) { gameIndex++; drawGamesMenu(); pushCanvas(); }
             else if (btn == 1) handleGameSelect();
             break;
         case STATE_SNAKE:
@@ -509,6 +617,14 @@ void handleShortPress(int btn) {
             if (btn == 0) { paddleY -= 15; if (paddleY < STATUS_BAR_H) paddleY = STATUS_BAR_H; }
             else if (btn == 2) { paddleY += 15; if (paddleY > SCREEN_H - 40) paddleY = SCREEN_H - 40; }
             else if (btn == 1 && pongGameOver) initPong();
+            break;
+        case STATE_BOTTLE:
+            if (btn == 0) { throwPower++; if (throwPower > 15) throwPower = 15; drawBottle(); pushCanvas(); }
+            else if (btn == 2) { throwPower--; if (throwPower < 5) throwPower = 5; drawBottle(); pushCanvas(); }
+            else if (btn == 1) {
+                if (bottleGameOver) initBottle();
+                else if (!bottleFlying) launchBottle();
+            }
             break;
         default: break;
     }
@@ -531,6 +647,7 @@ void handleLongPress(int btn) {
             case STATE_SNAKE:
             case STATE_FLAPPY:
             case STATE_PONG:
+            case STATE_BOTTLE:
                 handleStateTransition(STATE_DESKTOP); break;
             case STATE_DESKTOP:
                 handleStateTransition(STATE_LOCK_SCREEN); break;
@@ -552,9 +669,12 @@ void handleStateTransition(AppState newState) {
         case STATE_LOCK_SCREEN: drawLockScreen(); break;
         case STATE_DESKTOP: drawDesktop(); break;
         case STATE_CAMERA: initCamera(); drawCamera(); break;
-        case STATE_AI_CHAT: drawAIChat(); break;
+        case STATE_AI_CHAT:
+            aiBarFocus = false;
+            aiKeyboardActive = false;
+            drawAIChat(); break;
         case STATE_SETTINGS: settingsIndex = 0; drawSettings(); break;
-        case STATE_CUSTOMIZE: customizeIndex = 0; drawCustomize(); break;
+        case STATE_CUSTOMIZE: custIndex = 0; custExpandedIdx = -1; custSubIdx = 0; drawCustomize(); break;
         case STATE_WIFI_SETUP:
             if (!apMode) setupWiFiAP();
             drawWiFiSetup(); break;
@@ -565,6 +685,7 @@ void handleStateTransition(AppState newState) {
         case STATE_SNAKE: initSnake(); drawSnake(); break;
         case STATE_FLAPPY: initFlappy(); drawFlappy(); break;
         case STATE_PONG: initPong(); drawPong(); break;
+        case STATE_BOTTLE: initBottle(); drawBottle(); break;
         default: break;
     }
     pushCanvas();
@@ -574,7 +695,6 @@ void redrawCurrentState() {
     switch (currentState) {
         case STATE_LOCK_SCREEN: drawLockScreen(); break;
         case STATE_DESKTOP: drawDesktop(); break;
-        case STATE_CAMERA: break;
         case STATE_AI_CHAT: drawAIChat(); break;
         case STATE_SETTINGS: drawSettings(); break;
         case STATE_CUSTOMIZE: drawCustomize(); break;
@@ -582,10 +702,10 @@ void redrawCurrentState() {
         case STATE_GAMES_MENU: drawGamesMenu(); break;
         case STATE_SNAKE: drawSnake(); break;
         case STATE_FLAPPY: drawFlappy(); break;
-                case STATE_PONG: drawPong(); break;
+        case STATE_PONG: drawPong(); break;
+        case STATE_BOTTLE: drawBottle(); break;
         default: break;
     }
-    if (notifActive) drawNotification(notificationText);
     pushCanvas();
 }
 
@@ -597,11 +717,9 @@ void drawIconCamera(int cx, int cy, uint16_t color) {
     canvas.drawCircle(cx, cy, 5, color);
     canvas.fillCircle(cx, cy, 2, color);
     canvas.drawFastHLine(cx - 3, cy - 11, 6, color);
-    canvas.drawFastVLine(cx + 9, cy - 6, 3, color);
 }
 
 void drawIconNeural(int cx, int cy, uint16_t color) {
-    // 4-ray star
     for (int i = 0; i < 4; i++) {
         float a = i * 3.14159f / 2.0f;
         int x1 = cx + cos(a) * 10;
@@ -614,7 +732,6 @@ void drawIconNeural(int cx, int cy, uint16_t color) {
 
 void drawIconSettings(int cx, int cy, uint16_t color) {
     canvas.drawCircle(cx, cy, 4, color);
-    canvas.drawCircle(cx, cy, 2, color);
     for (int i = 0; i < 8; i++) {
         float a = i * 3.14159f / 4.0f;
         int x1 = cx + cos(a) * 6;
@@ -627,16 +744,13 @@ void drawIconSettings(int cx, int cy, uint16_t color) {
 
 void drawIconGame(int cx, int cy, uint16_t color) {
     canvas.drawRoundRect(cx - 12, cy - 6, 24, 12, 3, color);
-    // D-pad
     canvas.fillRect(cx - 9, cy - 1, 6, 2, color);
     canvas.fillRect(cx - 7, cy - 3, 2, 6, color);
-    // Buttons
     canvas.fillCircle(cx + 5, cy - 2, 1, color);
     canvas.fillCircle(cx + 8, cy + 1, 1, color);
 }
 
 void drawWifiArcs(int x, int y, uint16_t color) {
-    // 3 horizontal arcs stacked
     canvas.drawFastHLine(x - 6, y, 13, color);
     canvas.drawFastHLine(x - 4, y + 3, 9, color);
     canvas.drawFastHLine(x - 2, y + 6, 5, color);
@@ -658,11 +772,22 @@ void drawBattery(int x, int y, int percent) {
 // ============================================================
 void drawStatusBar() {
     canvas.fillRect(0, 0, SCREEN_W, STATUS_BAR_H, COL_BLACK);
-
     u8g2.setFont(u8g2_font_6x12_t_cyrillic);
     u8g2.setForegroundColor(COL_WHITE);
     u8g2.setCursor(4, 14);
     u8g2.print(timeStr);
+
+    // AI Chat keyboard indicators
+    if (currentState == STATE_AI_CHAT) {
+        int bx = SCREEN_W / 2 - 20;
+        canvas.fillRect(bx, 5, 16, 12, COL_YELLOW);
+        canvas.fillRect(bx + 20, 5, 16, 12, COL_RED);
+        if (aiBarFocus) {
+            uint16_t selCol = (aiBarSelection == 0) ? COL_YELLOW : COL_RED;
+            int sx = bx + aiBarSelection * 20;
+            canvas.drawRect(sx - 1, 4, 18, 14, COL_WHITE);
+        }
+    }
 
     int wx = SCREEN_W - 55;
     if (wifiConnected) drawWifiArcs(wx, 4, COL_GREEN);
@@ -674,29 +799,20 @@ void drawStatusBar() {
     u8g2.printf("%d%%", batteryPercent);
 }
 
-void updateStatusBar() {
-    struct tm timeinfo;
-    if (getLocalTime(&timeinfo, 50)) {
-        sprintf(timeStr, "%02d:%02d", timeinfo.tm_hour, timeinfo.tm_min);
-        ntpSynced = true;
-    }
-    wifiConnected = (WiFi.status() == WL_CONNECTED);
-    if (currentState != STATE_LOCK_SCREEN && currentState != STATE_CAMERA) {
-        drawStatusBar();
-        pushCanvas();
-    }
-}
-
 // ============================================================
 // LOCK SCREEN
 // ============================================================
 void drawLockScreen() {
     canvas.fillScreen(COL_DEEP_BG);
-
     if (hasLockScreen && lockScreenBuf) {
-        TJpgDec.drawJpg(0, 0, lockScreenBuf, lockScreenLen);
+        if (!isMjpeg) {
+            TJpgDec.drawJpg(0, 0, lockScreenBuf, lockScreenLen);
+        } else {
+            mjpegFrameOffset = 0;
+            findNextMjpegFrame();
+            drawMjpegFrame();
+        }
     }
-
     u8g2.setFont(u8g2_font_5x8_t_cyrillic);
     u8g2.setForegroundColor(COL_WHITE);
     String txt = "Нажмите среднюю";
@@ -705,90 +821,80 @@ void drawLockScreen() {
     u8g2.print(txt);
 }
 
+void findNextMjpegFrame() {
+    uint32_t pos = mjpegFrameOffset + 2;
+    while (pos < lockScreenLen - 1) {
+        if (lockScreenBuf[pos] == 0xFF && lockScreenBuf[pos + 1] == 0xD8) {
+            mjpegNextFrameOffset = pos;
+            return;
+        }
+        pos++;
+    }
+    mjpegNextFrameOffset = 0;
+}
+
+void drawMjpegFrame() {
+    uint32_t frameLen = mjpegNextFrameOffset - mjpegFrameOffset;
+    if (frameLen > 0 && frameLen < lockScreenLen) {
+        TJpgDec.drawJpg(0, 0, lockScreenBuf + mjpegFrameOffset, frameLen);
+        mjpegFrameOffset = mjpegNextFrameOffset;
+        findNextMjpegFrame();
+    }
+}
+
 // ============================================================
-// DESKTOP (HyperOS style with icons)
+// DESKTOP
 // ============================================================
 const char* sectionNames[4] = {"Камера", "Нейронка", "Настройки", "Игры"};
-
 void drawDesktop() {
+    canvas.fillScreen(COL_BLACK);
     if (hasWallpaper && wallpaperBuf) {
         TJpgDec.drawJpg(0, 0, wallpaperBuf, wallpaperLen);
     } else {
         canvas.fillScreen(COL_DEEP_BG);
-        // Subtle gradient dots
-        for (int i = 0; i < 20; i++) {
-            canvas.fillCircle(random(SCREEN_W), random(SCREEN_H), 1, COL_MID_GRAY);
-        }
     }
-
     drawStatusBar();
+    setUIFont();
 
     int startY = STATUS_BAR_H + 20;
-
     if (desktopLayout == LAYOUT_GRID) {
         for (int i = 0; i < 4; i++) {
             int section = sectionOrder[i];
             int gx = (i % 2) * 150 + 10;
             int gy = (i / 2) * 90 + startY;
-
             uint16_t fillCol = (i == menuIndex) ? colHighlight : COL_DARK_GRAY;
-            uint16_t borderCol = (i == menuIndex) ? COL_WHITE : COL_MID_GRAY;
-
             canvas.fillRoundRect(gx, gy, 140, 70, 10, fillCol);
-            canvas.drawRoundRect(gx, gy, 140, 70, 10, borderCol);
-
+            canvas.drawRoundRect(gx, gy, 140, 70, 10, COL_WHITE);
             uint16_t textCol = (section == 1) ? colNeural : COL_WHITE;
             uint16_t iconCol = (i == menuIndex) ? COL_WHITE : textCol;
-
-            // Icon
-            int iconX = gx + 25;
-            int iconY = gy + 35;
+            int iconX = gx + 25, iconY = gy + 35;
             if (section == 0) drawIconCamera(iconX, iconY, iconCol);
             else if (section == 1) drawIconNeural(iconX, iconY, iconCol);
             else if (section == 2) drawIconSettings(iconX, iconY, iconCol);
             else drawIconGame(iconX, iconY, iconCol);
-
-            // Text
-            u8g2.setFont(u8g2_font_6x13_t_cyrillic);
             u8g2.setForegroundColor(textCol);
-            String name = sectionNames[section];
-            int16_t tw = name.length() * 6;
             u8g2.setCursor(gx + 50, gy + 40);
-            u8g2.print(name);
+            u8g2.print(sectionNames[section]);
         }
     } else {
         int xOff = (desktopLayout == LAYOUT_CENTERED) ? 30 : 10;
         int itemH = 42;
-
         for (int i = 0; i < 4; i++) {
             int section = sectionOrder[i];
             int y = startY + i * (itemH + 6);
-
             uint16_t fillCol = (i == menuIndex) ? colHighlight : COL_DARK_GRAY;
             canvas.fillRoundRect(xOff, y, SCREEN_W - xOff * 2, itemH, 8, fillCol);
             canvas.drawRoundRect(xOff, y, SCREEN_W - xOff * 2, itemH, 8, COL_WHITE);
-
             uint16_t textCol = (section == 1) ? colNeural : COL_WHITE;
             uint16_t iconCol = (i == menuIndex) ? COL_WHITE : textCol;
-
-            // Icon
-            int iconX = xOff + 22;
-            int iconY = y + itemH / 2;
+            int iconX = xOff + 22, iconY = y + itemH / 2;
             if (section == 0) drawIconCamera(iconX, iconY, iconCol);
             else if (section == 1) drawIconNeural(iconX, iconY, iconCol);
             else if (section == 2) drawIconSettings(iconX, iconY, iconCol);
             else drawIconGame(iconX, iconY, iconCol);
-
-            // Text
-            u8g2.setFont(u8g2_font_6x13_t_cyrillic);
             u8g2.setForegroundColor(textCol);
             u8g2.setCursor(xOff + 48, y + 26);
             u8g2.print(sectionNames[section]);
-
-            // Arrow
-            canvas.fillTriangle(SCREEN_W - xOff - 16, y + itemH/2 - 4,
-                                 SCREEN_W - xOff - 16, y + itemH/2 + 4,
-                                 SCREEN_W - xOff - 10, y + itemH/2, textCol);
         }
     }
 }
@@ -796,29 +902,22 @@ void drawDesktop() {
 // ============================================================
 // CAMERA
 // ============================================================
+String camErrStr = "";
 void initCamera() {
     if (cameraInitialized) return;
-
+    delay(100);
     camera_config_t config;
     config.ledc_channel = LEDC_CHANNEL_0;
     config.ledc_timer = LEDC_TIMER_0;
-    config.pin_d0 = CAM_PIN_D0;
-    config.pin_d1 = CAM_PIN_D1;
-    config.pin_d2 = CAM_PIN_D2;
-    config.pin_d3 = CAM_PIN_D3;
-    config.pin_d4 = CAM_PIN_D4;
-    config.pin_d5 = CAM_PIN_D5;
-    config.pin_d6 = CAM_PIN_D6;
-    config.pin_d7 = CAM_PIN_D7;
-    config.pin_xclk = CAM_PIN_XCLK;
-    config.pin_pclk = CAM_PIN_PCLK;
-    config.pin_vsync = CAM_PIN_VSYNC;
-    config.pin_href = CAM_PIN_HREF;
-    config.pin_sscb_sda = CAM_PIN_SIOD;
-    config.pin_sscb_scl = CAM_PIN_SIOC;
-    config.pin_pwdn = CAM_PIN_PWDN;
-    config.pin_reset = CAM_PIN_RESET;
-    config.xclk_freq_hz = 16000000;
+    config.pin_d0 = CAM_PIN_D0; config.pin_d1 = CAM_PIN_D1;
+    config.pin_d2 = CAM_PIN_D2; config.pin_d3 = CAM_PIN_D3;
+    config.pin_d4 = CAM_PIN_D4; config.pin_d5 = CAM_PIN_D5;
+    config.pin_d6 = CAM_PIN_D6; config.pin_d7 = CAM_PIN_D7;
+    config.pin_xclk = CAM_PIN_XCLK; config.pin_pclk = CAM_PIN_PCLK;
+    config.pin_vsync = CAM_PIN_VSYNC; config.pin_href = CAM_PIN_HREF;
+    config.pin_sscb_sda = CAM_PIN_SIOD; config.pin_sscb_scl = CAM_PIN_SIOC;
+    config.pin_pwdn = CAM_PIN_PWDN; config.pin_reset = CAM_PIN_RESET;
+    config.xclk_freq_hz = 20000000;
     config.pixel_format = PIXFORMAT_JPEG;
     config.frame_size = FRAMESIZE_QVGA;
     config.jpeg_quality = 12;
@@ -830,7 +929,8 @@ void initCamera() {
     if (err == ESP_OK) {
         cameraInitialized = true;
     } else {
-        Serial.printf("Camera init failed: %s\n", esp_err_to_name(err));
+        camErrStr = String(esp_err_to_name(err));
+        Serial.printf("Camera init failed: %s\n", camErrStr.c_str());
     }
 }
 
@@ -845,29 +945,26 @@ void drawCamera() {
     canvas.fillScreen(COL_BLACK);
     if (!cameraInitialized) {
         u8g2.setFont(u8g2_font_6x13_t_cyrillic);
+        u8g2.setForegroundColor(COL_RED);
+        u8g2.setCursor(40, 110);
+        u8g2.print("Ошибка камеры:");
         u8g2.setForegroundColor(COL_WHITE);
-        u8g2.setCursor(80, 120);
-        u8g2.print("Ошибка камеры");
+        u8g2.setCursor(40, 130);
+        u8g2.print(camErrStr);
     }
 }
 
 void cameraStreamLoop() {
     if (!cameraInitialized) return;
-
     camera_fb_t *fb = esp_camera_fb_get();
     if (!fb) return;
-
     if (fb->format == PIXFORMAT_JPEG) {
-        // Draw directly to canvas via TJpgDec callback
         canvas.fillScreen(COL_BLACK);
         TJpgDec.drawJpg(0, 0, fb->buf, fb->len);
-
-        // Crosshair corners
         canvas.drawRect(4, 4, 25, 25, COL_WHITE);
         canvas.drawRect(SCREEN_W - 29, 4, 25, 25, COL_WHITE);
         canvas.drawRect(4, SCREEN_H - 29, 25, 25, COL_WHITE);
         canvas.drawRect(SCREEN_W - 29, SCREEN_H - 29, 25, 25, COL_WHITE);
-
         pushCanvas();
     }
     esp_camera_fb_return(fb);
@@ -875,18 +972,12 @@ void cameraStreamLoop() {
 
 void takePhoto() {
     if (!cameraInitialized) return;
-
     sensor_t *s = esp_camera_sensor_get();
-    if (s) {
-        s->set_framesize(s, FRAMESIZE_SVGA);
-        s->set_quality(s, 10);
-    }
-
+    if (s) { s->set_framesize(s, FRAMESIZE_SVGA); s->set_quality(s, 10); }
     for (int i = 0; i < 4; i++) {
         camera_fb_t *fb = esp_camera_fb_get();
         if (fb) esp_camera_fb_return(fb);
     }
-
     camera_fb_t *fb = esp_camera_fb_get();
     if (fb && fb->format == PIXFORMAT_JPEG) {
         if (aiPhotoBuf) free(aiPhotoBuf);
@@ -898,7 +989,7 @@ void takePhoto() {
 }
 
 // ============================================================
-// AI CHAT
+// AI CHAT (with keyboard)
 // ============================================================
 void sendToAI() {
     if (!wifiConnected && wifiSSID.length() > 0) {
@@ -907,58 +998,65 @@ void sendToAI() {
         while (WiFi.status() != WL_CONNECTED && millis() - start < 10000) delay(100);
         wifiConnected = (WiFi.status() == WL_CONNECTED);
     }
-
     if (!wifiConnected || !aiPhotoBuf || aiPhotoLen == 0) {
         aiResponse = "Нет Wi-Fi или фото.";
-        aiTotalPages = 1;
-        aiCurrentPage = 0;
+        aiTotalPages = 1; aiCurrentPage = 0;
         return;
     }
 
     size_t b64_len = 0;
     int estimated = aiPhotoLen * 4 / 3 + 16;
     unsigned char* b64_buf = (unsigned char*)ps_malloc(estimated);
-    if (!b64_buf) {
-        aiResponse = "Ошибка памяти PSRAM";
-        return;
-    }
-
+    if (!b64_buf) { aiResponse = "Ошибка памяти"; return; }
     int ret = mbedtls_base64_encode(b64_buf, estimated, &b64_len, aiPhotoBuf, aiPhotoLen);
     if (ret != 0) { free(b64_buf); aiResponse = "Ошибка base64"; return; }
     b64_buf[b64_len] = '\0';
 
-        // Build JSON in PSRAM using ArduinoJson
-    DynamicJsonDocument payload(131072);
+        DynamicJsonDocument payload(131072);
     payload["model"] = apiModel;
     JsonArray messages = payload.createNestedArray("messages");
     JsonObject msg = messages.createNestedObject();
     msg["role"] = "user";
     JsonArray content = msg.createNestedArray("content");
-
     JsonObject textPart = content.createNestedObject();
     textPart["type"] = "text";
     textPart["text"] = "Реши задачу с фото кратко и по шагам на русском языке.";
-
     JsonObject imagePart = content.createNestedObject();
     imagePart["type"] = "image_url";
     JsonObject imageUrl = imagePart.createNestedObject("image_url");
-    String dataUrl = "data:image/jpeg;base64," + String((char*)b64_buf);
-    imageUrl["url"] = dataUrl;
-
+    imageUrl["url"] = "data:image/jpeg;base64," + String((char*)b64_buf);
     free(b64_buf);
 
     String jsonPayload;
     serializeJson(payload, jsonPayload);
+    sendRequestToAPI(jsonPayload);
+}
 
+void sendTextToAI(String text) {
+    if (!wifiConnected && wifiSSID.length() > 0) {
+        WiFi.begin(wifiSSID.c_str(), wifiPass.c_str());
+        unsigned long start = millis();
+        while (WiFi.status() != WL_CONNECTED && millis() - start < 10000) delay(100);
+        wifiConnected = (WiFi.status() == WL_CONNECTED);
+    }
+    if (!wifiConnected) { aiResponse = "Нет Wi-Fi."; return; }
+
+    text.replace("\"", "\\\"");
+    text.replace("\n", " ");
+
+    String jsonPayload = "{\"model\":\"" + apiModel + "\","
+        "\"messages\":[{\"role\":\"user\",\"content\":\"" + text + "\"}]}";
+    sendRequestToAPI(jsonPayload);
+}
+
+void sendRequestToAPI(String jsonPayload) {
     WiFiClientSecure client;
     client.setInsecure();
-
     HTTPClient https;
     https.begin(client, apiUrl);
     https.addHeader("Content-Type", "application/json");
     https.addHeader("Authorization", "Bearer " + apiKey);
     https.setTimeout(30000);
-
     int httpCode = https.POST(jsonPayload);
 
     if (httpCode == HTTP_CODE_OK || httpCode == 200) {
@@ -974,11 +1072,10 @@ void sendToAI() {
                     aiResponse.replace("\\n", "\n");
                 } else aiResponse = "Пустой ответ";
             }
-        } else aiResponse = "Ошибка JSON: " + String(error.c_str());
+        } else aiResponse = "Ошибка JSON";
     } else {
         aiResponse = "Ошибка HTTP: " + String(httpCode);
     }
-
     https.end();
 
     int linesPer = (SCREEN_H - STATUS_BAR_H - 40) / 14;
@@ -993,18 +1090,26 @@ void drawAIChat() {
     canvas.fillScreen(COL_BLACK);
     drawStatusBar();
 
+    if (aiKeyboardActive) {
+        drawAIKeyboard();
+        return;
+    }
+
     u8g2.setFont(u8g2_font_6x13_t_cyrillic);
     u8g2.setForegroundColor(colNeural);
     u8g2.setCursor(4, STATUS_BAR_H + 16);
     u8g2.print("Нейронка:");
 
+    drawAIChatPage();
+}
+
+void drawAIChatPage() {
     int startY = STATUS_BAR_H + 24;
     int lineH = 14;
     int maxLines = (SCREEN_H - startY - 20) / lineH;
 
     canvas.fillRect(0, startY, SCREEN_W, SCREEN_H - startY, COL_BLACK);
-
-    u8g2.setFont(u8g2_font_6x13_t_cyrillic);
+    setUIFont();
     u8g2.setForegroundColor(colText);
 
     int startChar = aiCurrentPage * maxLines * 38;
@@ -1021,6 +1126,115 @@ void drawAIChat() {
     u8g2.printf("%d/%d", aiCurrentPage + 1, aiTotalPages);
 }
 
+void drawAIKeyboard() {
+    canvas.fillRect(0, STATUS_BAR_H, SCREEN_W, SCREEN_H - STATUS_BAR_H, COL_BLACK);
+    // Input line
+    int inputY = STATUS_BAR_H + 5;
+    canvas.fillRect(0, inputY, SCREEN_W, 20, COL_DEEP_BG);
+    u8g2.setFont(u8g2_font_6x12_t_cyrillic);
+    u8g2.setForegroundColor(COL_YELLOW);
+    u8g2.setCursor(4, inputY + 14);
+    String displayText = aiInputText.length() > 30 ? aiInputText.substring(aiInputText.length() - 30) : aiInputText;
+    u8g2.print(">" + displayText);
+
+    // Keyboard grid
+    int kbStartY = inputY + 24;
+    int kbH = SCREEN_H - kbStartY - 5;
+
+    if (aiKeyboardType == 0) {
+        // Calculator: 4 cols x 5 rows
+        const char* keys[] = {"0","1","2","3","4","5","6","7","8","9","+","-","*","/","=",".","(",")","<-","OK"};
+        int cols = 4, rows = 5;
+        int cellW = SCREEN_W / cols;
+        int cellH = kbH / rows;
+
+        for (int r = 0; r < rows; r++) {
+            for (int c = 0; c < cols; c++) {
+                int idx = r * cols + c;
+                int x = c * cellW;
+                int y = kbStartY + r * cellH;
+
+                uint16_t bgCol = (idx == kbCursor) ? COL_CYAN : COL_DARK_GRAY;
+                canvas.fillRoundRect(x + 1, y + 1, cellW - 2, cellH - 2, 3, bgCol);
+
+                if (idx == kbCursor) {
+                    canvas.drawRect(x, y, cellW, cellH, COL_WHITE);
+                }
+
+                u8g2.setFont(u8g2_font_6x12_t_cyrillic);
+                u8g2.setForegroundColor(COL_WHITE);
+                int tw = strlen(keys[idx]) * 6;
+                u8g2.setCursor(x + (cellW - tw) / 2, y + cellH / 2 + 4);
+                u8g2.print(keys[idx]);
+            }
+        }
+    } else {
+        // Russian letters: 6 cols x 6 rows
+        const char* keys[] = {"А","Б","В","Г","Д","Е","Ж","З","И","К","Л","М","Н","О","П","Р","С","Т","У","Ф","Х","Ц","Ч","Ш","Щ","Ы","Ь","Э","Ю","Я","_","<-","OK","","",""};
+        int cols = 6, rows = 6;
+        int cellW = SCREEN_W / cols;
+        int cellH = kbH / rows;
+
+        for (int r = 0; r < rows; r++) {
+            for (int c = 0; c < cols; c++) {
+                int idx = r * cols + c;
+                if (idx >= 36) break;
+                int x = c * cellW;
+                int y = kbStartY + r * cellH;
+
+                uint16_t bgCol = (idx == kbCursor) ? COL_CYAN : COL_DARK_GRAY;
+                canvas.fillRoundRect(x + 1, y + 1, cellW - 2, cellH - 2, 3, bgCol);
+
+                if (idx == kbCursor) {
+                    canvas.drawRect(x, y, cellW, cellH, COL_WHITE);
+                }
+
+                u8g2.setFont(u8g2_font_5x8_t_cyrillic);
+                u8g2.setForegroundColor(COL_WHITE);
+                int tw = strlen(keys[idx]) * 5;
+                u8g2.setCursor(x + (cellW - tw) / 2, y + cellH / 2 + 3);
+                u8g2.print(keys[idx]);
+            }
+        }
+    }
+}
+
+void handleKeyInput() {
+    if (aiKeyboardType == 0) {
+        const char* keys[] = {"0","1","2","3","4","5","6","7","8","9","+","-","*","/","=",".","(",")","<-","OK"};
+        String key = keys[kbCursor];
+        if (key == "<-") {
+            if (aiInputText.length() > 0) aiInputText.remove(aiInputText.length() - 1);
+        } else if (key == "OK") {
+            if (aiInputText.length() > 0) {
+                aiKeyboardActive = false;
+                sendTextToAI(aiInputText);
+                aiInputText = "";
+            }
+        } else {
+            aiInputText += key;
+        }
+    } else {
+        const char* keys[] = {"А","Б","В","Г","Д","Е","Ж","З","И","К","Л","М","Н","О","П","Р","С","Т","У","Ф","Х","Ц","Ч","Ш","Щ","Ы","Ь","Э","Ю","Я"," ","<-","OK","","",""};
+        if (kbCursor < 36) {
+            String key = keys[kbCursor];
+            if (key == "<-") {
+                if (aiInputText.length() > 0) aiInputText.remove(aiInputText.length() - 1);
+            } else if (key == "OK") {
+                if (aiInputText.length() > 0) {
+                    aiKeyboardActive = false;
+                    sendTextToAI(aiInputText);
+                    aiInputText = "";
+                }
+            } else {
+                aiInputText += key;
+            }
+        }
+    }
+    drawAIKeyboard();
+    pushCanvas();
+}
+
 // ============================================================
 // SETTINGS
 // ============================================================
@@ -1033,20 +1247,18 @@ const char* settingsItems[] = {
 void drawSettings() {
     canvas.fillScreen(COL_BLACK);
     drawStatusBar();
-
     u8g2.setFont(u8g2_font_6x13_t_cyrillic);
     u8g2.setForegroundColor(colNeural);
     u8g2.setCursor(4, STATUS_BAR_H + 16);
     u8g2.print("Настройки");
 
+    setUIFont();
     int startY = STATUS_BAR_H + 26;
     int itemH = 30;
     for (int i = 0; i < 6; i++) {
         int y = startY + i * (itemH + 4);
         uint16_t col = (i == settingsIndex) ? colHighlight : COL_DARK_GRAY;
         canvas.fillRoundRect(6, y, SCREEN_W - 12, itemH, 6, col);
-
-        u8g2.setFont(u8g2_font_6x13_t_cyrillic);
         u8g2.setForegroundColor(colText);
         u8g2.setCursor(14, y + 20);
         u8g2.print(settingsItems[i]);
@@ -1066,7 +1278,6 @@ void handleSettingsSelect() {
             prefs.putInt("wifi_pwr", pwr);
             prefs.end();
             WiFi.setTxPower((wifi_power_t)(pwr * 4));
-            showNotification("Мощность: " + String(pwr) + "dBm");
             break;
         }
         case 5: handleStateTransition(STATE_DIAGNOSTICS); break;
@@ -1074,91 +1285,129 @@ void handleSettingsSelect() {
 }
 
 // ============================================================
-// CUSTOMIZATION
+// CUSTOMIZATION (Accordion style)
 // ============================================================
-const char* customizeItems[] = {
-    "Цвет выделения", "Цвет текста", "Цвет Нейронки",
-    "Размер шрифта", "Макет рабочего стола", "Порядок разделов"
+const char* custMainItems[] = {
+    "Цвет выделения >", "Цвет текста >", "Цвет Нейронки >",
+    "Размер шрифта >", "Макет рабочего стола >", "Порядок разделов >"
 };
+
+const char* custSubItems[6][6] = {
+    {"Голубой", "Оранжевый", "Зелёный", "Фиолетовый", "Красный", "Белый"},
+    {"Белый", "Светло-серый", "Мятный", "Жёлтый", "Голубой"},
+    {"Тёмно-оранжевый", "Золотой", "Бирюзовый", "Розовый", "Зелёный"},
+    {"Компактный", "Стандартный", "Крупный"},
+    {"Список слева", "Список по центру", "Сетка 2x2"},
+    {"Камера", "Нейронка", "Настройки", "Игры"}
+};
+
+int getSubItemCount(int idx) {
+    int counts[] = {6, 5, 5, 3, 3, 4};
+    return counts[idx];
+}
 
 void drawCustomize() {
     canvas.fillScreen(COL_BLACK);
     drawStatusBar();
-
     u8g2.setFont(u8g2_font_6x13_t_cyrillic);
     u8g2.setForegroundColor(colNeural);
     u8g2.setCursor(4, STATUS_BAR_H + 16);
     u8g2.print("Персонализация");
 
+    setUIFont();
     int startY = STATUS_BAR_H + 26;
-    int itemH = 30;
-    for (int i = 0; i < 6; i++) {
-        int y = startY + i * (itemH + 4);
-        uint16_t col = (i == customizeIndex) ? colHighlight : COL_DARK_GRAY;
-        canvas.fillRoundRect(6, y, SCREEN_W - 12, itemH, 6, col);
+    int mainH = 28;
+    int subH = 20;
 
-        u8g2.setFont(u8g2_font_6x13_t_cyrillic);
+    int y = startY;
+    for (int i = 0; i < 6; i++) {
+        uint16_t col = (custExpandedIdx < 0 && i == custIndex) ? colHighlight : COL_DARK_GRAY;
+        canvas.fillRoundRect(6, y, SCREEN_W - 12, mainH, 5, col);
         u8g2.setForegroundColor(colText);
-        u8g2.setCursor(14, y + 20);
-        u8g2.print(customizeItems[i]);
+        u8g2.setCursor(12, y + 19);
+        u8g2.print(custMainItems[i]);
+        y += mainH + 3;
+
+        // Draw expanded sub-items
+        if (custExpandedIdx == i) {
+            int subCount = getSubItemCount(i);
+            for (int s = 0; s < subCount; s++) {
+                uint16_t subCol = (s == custSubIdx) ? colHighlight : COL_MID_GRAY;
+                canvas.fillRoundRect(6 + TAB_INDENT, y, SCREEN_W - 12 - TAB_INDENT, subH, 4, subCol);
+                u8g2.setFont(u8g2_font_5x8_t_cyrillic);
+                u8g2.setForegroundColor(colText);
+                u8g2.setCursor(12 + TAB_INDENT, y + 14);
+                u8g2.print(custSubItems[i][s]);
+                y += subH + 2;
+            }
+        }
     }
 }
 
-void handleCustomizeSelect() {
-    uint16_t highlightColors[] = {COL_CYAN, COL_ORANGE, COL_GREEN, COL_PURPLE, COL_RED, COL_WHITE};
-    uint16_t textColors[] = {COL_WHITE, COL_LIGHT_GRAY, COL_MINT, COL_YELLOW, COL_CYAN};
-    uint16_t neuralColors[] = {COL_ORANGE, COL_GOLD, COL_TEAL, COL_PINK, COL_GREEN};
+void handleCustomizeSubSelect() {
+    if (custExpandedIdx < 0) return;
+    int idx = custExpandedIdx;
+    int sub = custSubIdx;
 
     prefs.begin("settings", false);
-    switch (customizeIndex) {
+    switch (idx) {
         case 0: {
-            static int hIdx = 0; hIdx = (hIdx + 1) % 6;
-            colHighlight = highlightColors[hIdx];
-            prefs.putInt("hl_color", hIdx); break;
+            uint16_t colors[] = {COL_CYAN, COL_ORANGE, COL_GREEN, COL_PURPLE, COL_RED, COL_WHITE};
+            colHighlight = colors[sub];
+            prefs.putInt("hl_color", sub);
+            break;
         }
         case 1: {
-            static int tIdx = 0; tIdx = (tIdx + 1) % 5;
-            colText = textColors[tIdx];
-            prefs.putInt("txt_color", tIdx); break;
+            uint16_t colors[] = {COL_WHITE, COL_LIGHT_GRAY, COL_MINT, COL_YELLOW, COL_CYAN};
+            colText = colors[sub];
+            prefs.putInt("txt_color", sub);
+            break;
         }
         case 2: {
-            static int nIdx = 0; nIdx = (nIdx + 1) % 5;
-            colNeural = neuralColors[nIdx];
-            prefs.putInt("neu_color", nIdx); break;
+            uint16_t colors[] = {COL_ORANGE, COL_GOLD, COL_TEAL, COL_PINK, COL_GREEN};
+            colNeural = colors[sub];
+            prefs.putInt("neu_color", sub);
+            break;
         }
         case 3:
-            fontSize = (fontSize + 1) % 3;
-            prefs.putInt("font_sz", fontSize); break;
+            fontSize = sub;
+            prefs.putInt("font_sz", fontSize);
+            break;
         case 4:
-            desktopLayout = (DesktopLayout)((desktopLayout + 1) % 3);
-            prefs.putInt("layout", desktopLayout); break;
+            desktopLayout = (DesktopLayout)sub;
+            prefs.putInt("layout", desktopLayout);
+            break;
         case 5: {
-            uint8_t temp = sectionOrder[3];
-            for (int i = 3; i > 0; i--) sectionOrder[i] = sectionOrder[i-1];
-            sectionOrder[0] = temp;
-            for (int i = 0; i < 4; i++) {
-                String key = "sec_" + String(i);
-                prefs.putInt(key.c_str(), sectionOrder[i]);
+            // Move selected section up by 1
+            if (sub > 0) {
+                uint8_t temp = sectionOrder[sub];
+                sectionOrder[sub] = sectionOrder[sub - 1];
+                sectionOrder[sub - 1] = temp;
+                for (int i = 0; i < 4; i++) {
+                    String key = "sec_" + String(i);
+                    prefs.putInt(key.c_str(), sectionOrder[i]);
+                }
             }
             break;
         }
     }
     prefs.end();
-    showNotification("Сохранено");
+
+    custExpandedIdx = -1;
+    custSubIdx = 0;
+    drawCustomize();
+    pushCanvas();
 }
 
 // ============================================================
-// WI-FI SETUP (Web Portal)
+// WI-FI SETUP
 // ============================================================
 void connectToSavedWiFi() {
     if (wifiSSID.length() == 0) return;
     WiFi.mode(WIFI_STA);
     WiFi.begin(wifiSSID.c_str(), wifiPass.c_str());
     unsigned long start = millis();
-    while (WiFi.status() != WL_CONNECTED && millis() - start < 10000) {
-        delay(200);
-        Serial.print(".");
-    }
+    while (WiFi.status() != WL_CONNECTED && millis() - start < 10000) delay(200);
     wifiConnected = (WiFi.status() == WL_CONNECTED);
 }
 
@@ -1167,79 +1416,39 @@ void setupWiFiAP() {
     WiFi.softAP("ESP32-AI-Setup", "12345678");
 
     server.on("/", HTTP_GET, []() {
-        String html = "<!DOCTYPE html><html><head><meta charset='UTF-8'>";
-        html += "<meta name='viewport' content='width=device-width,initial-scale=1'>";
-        html += "<title>ESP32-AI Setup</title>";
-        html += "<style>body{font-family:sans-serif;background:#1a1a2e;color:#eee;padding:20px;}";
-        html += "input,button{padding:10px;margin:5px 0;width:100%;border-radius:6px;border:none;box-sizing:border-box;}";
-        html += "button{background:#04FF;color:#000;font-weight:bold;cursor:pointer;}</style></head><body>";
-        html += "<h2>Настройка ESP32-AI</h2>";
-        html += "<form action='/save' method='POST'>";
-        html += "<h3>Wi-Fi</h3>";
-        html += "<input name='ssid' placeholder='SSID Wi-Fi' value='" + wifiSSID + "'>";
-        html += "<input name='pass' type='password' placeholder='Пароль Wi-Fi' value='" + wifiPass + "'>";
-        html += "<h3>API</h3>";
+        String html = "<!DOCTYPE html><html><head><meta charset='UTF-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>ESP32-AI Setup</title>";
+        html += "<style>body{font-family:sans-serif;background:#1a1a2e;color:#eee;padding:20px;}input,button{padding:10px;margin:5px 0;width:100%;border-radius:6px;border:none;box-sizing:border-box;}button{background:#04FF;color:#000;font-weight:bold;}</style></head><body>";
+        html += "<h2>Настройка</h2><form action='/save' method='POST'>";
+        html += "<input name='ssid' placeholder='SSID' value='" + wifiSSID + "'>";
+        html += "<input name='pass' type='password' placeholder='Пароль' value='" + wifiPass + "'>";
         html += "<input name='key' placeholder='API Key' value='" + apiKey + "'>";
         html += "<input name='model' placeholder='Модель' value='" + apiModel + "'>";
-        html += "<input name='url' placeholder='API URL' value='" + apiUrl + "'>";
+        html += "<input name='url' placeholder='URL' value='" + apiUrl + "'>";
         html += "<button type='submit'>Сохранить</button></form>";
-        html += "<h3>Загрузить заставку блокировки</h3>";
-        html += "<form action='/upload' method='POST' enctype='multipart/form-data'>";
-        html += "<input type='file' name='file' accept='.jpg,.mjpeg'>";
-        html += "<input type='hidden' name='type' value='lock'>";
-        html += "<button type='submit'>Загрузить заставку</button></form>";
-        html += "<h3>Загрузить обои рабочего стола</h3>";
-        html += "<form action='/upload' method='POST' enctype='multipart/form-data'>";
-        html += "<input type='file' name='file' accept='.jpg'>";
-        html += "<input type='hidden' name='type' value='wall'>";
-        html += "<button type='submit'>Загрузить обои</button></form>";
-        html += "<form action='/delete' method='POST'><button type='submit' style='background:#F800'>Удалить обои/заставку</button></form>";
-        html += "</body></html>";
+        html += "<h3>Заставка</h3><form action='/upload' method='POST' enctype='multipart/form-data'><input type='file' name='file' accept='.jpg,.mjpeg'><input type='hidden' name='type' value='lock'><button>Загрузить заставку</button></form>";
+        html += "<h3>Обои</h3><form action='/upload' method='POST' enctype='multipart/form-data'><input type='file' name='file' accept='.jpg'><input type='hidden' name='type' value='wall'><button>Загрузить обои</button></form>";
+        html += "<form action='/delete' method='POST'><button style='background:#F800'>Удалить</button></form></body></html>";
         server.send(200, "text/html", html);
     });
 
     server.on("/save", HTTP_POST, []() {
-        String ssid = server.arg("ssid");
-        String pass = server.arg("pass");
-        String key = server.arg("key");
-        String model = server.arg("model");
-        String url = server.arg("url");
-
         prefs.begin("settings", false);
-        if (ssid.length() > 0) {
-            wifiSSID = ssid;
-            prefs.putString("wifi_ssid", wifiSSID);
-        }
-        if (pass.length() > 0) {
-            wifiPass = pass;
-            prefs.putString("wifi_pass", wifiPass);
-        }
-        if (key.length() > 0) {
-            apiKey = key;
-            prefs.putString("api_key", apiKey);
-        }
-        if (model.length() > 0) {
-            apiModel = model;
-            prefs.putString("api_model", apiModel);
-        }
-        if (url.length() > 0) {
-            apiUrl = url;
-            prefs.putString("api_url", apiUrl);
-        }
+        if (server.arg("ssid").length() > 0) { wifiSSID = server.arg("ssid"); prefs.putString("wifi_ssid", wifiSSID); }
+        if (server.arg("pass").length() > 0) { wifiPass = server.arg("pass"); prefs.putString("wifi_pass", wifiPass); }
+        if (server.arg("key").length() > 0) { apiKey = server.arg("key"); prefs.putString("api_key", apiKey); }
+        if (server.arg("model").length() > 0) { apiModel = server.arg("model"); prefs.putString("api_model", apiModel); }
+        if (server.arg("url").length() > 0) { apiUrl = server.arg("url"); prefs.putString("api_url", apiUrl); }
         prefs.end();
-
-        server.send(200, "text/html", "<html><head><meta charset='UTF-8'></head><body><h2>Сохранено! Перезагрузка...</h2><script>setTimeout(()=>location.href='/',2000)</script></body></html>");
+        server.send(200, "text/html", "<html><head><meta charset='UTF-8'></head><body><h2>OK</h2><script>setTimeout(()=>location.href='/',2000)</script></body></html>");
         delay(2000);
         ESP.restart();
     });
 
     server.on("/upload", HTTP_POST, []() {
-        server.send(200, "text/html", "<html><head><meta charset='UTF-8'></head><body><h2>Загружено!</h2><script>setTimeout(()=>location.href='/',2000)</script></body></html>");
+        server.send(200, "text/html", "<html><head><meta charset='UTF-8'></head><body><h2>OK</h2><script>setTimeout(()=>location.href='/',2000)</script></body></html>");
     }, []() {
         HTTPUpload& upload = server.upload();
-        static String fileType = "";
-        static String fileName = "";
-
+        static String fileType = "", fileName = "";
         if (upload.status == UPLOAD_FILE_START) {
             fileType = server.arg("type");
             fileName = upload.filename;
@@ -1249,9 +1458,8 @@ void setupWiFiAP() {
         } else if (upload.status == UPLOAD_FILE_END) {
             String finalPath;
             if (fileType == "lock") {
-                if (fileName.endsWith(".mjpeg") || fileName.endsWith(".MJPEG") || fileName.endsWith(".avi")) {
-                    finalPath = "/lock.mjpeg";
-                } else finalPath = "/lock.jpg";
+                if (fileName.endsWith(".mjpeg") || fileName.endsWith(".MJPEG") || fileName.endsWith(".avi")) finalPath = "/lock.mjpeg";
+                else finalPath = "/lock.jpg";
             } else finalPath = "/wall.jpg";
             LittleFS.remove(finalPath);
             LittleFS.rename("/upload.tmp", finalPath);
@@ -1265,43 +1473,27 @@ void setupWiFiAP() {
         LittleFS.remove("/wall.jpg");
         hasLockScreen = false;
         hasWallpaper = false;
-        server.send(200, "text/html", "<html><head><meta charset='UTF-8'></head><body><h2>Удалено!</h2><script>setTimeout(()=>location.href='/',2000)</script></body></html>");
+        server.send(200, "text/html", "<html><head><meta charset='UTF-8'></head><body><h2>OK</h2></body></html>");
     });
 
     server.begin();
     apMode = true;
 }
 
-void stopWiFiAP() {
-    if (apMode) {
-        server.stop();
-        WiFi.softAPdisconnect(true);
-        apMode = false;
-    }
-}
-
 void drawWiFiSetup() {
     canvas.fillScreen(COL_BLACK);
     drawStatusBar();
-
     u8g2.setFont(u8g2_font_6x13_t_cyrillic);
     u8g2.setForegroundColor(colNeural);
     u8g2.setCursor(4, STATUS_BAR_H + 16);
     u8g2.print("Wi-Fi и API");
-
     u8g2.setFont(u8g2_font_6x12_t_cyrillic);
     u8g2.setForegroundColor(colText);
     int y = STATUS_BAR_H + 34;
-
-    u8g2.setCursor(4, y); u8g2.print("Точка доступа:"); y += 14;
-    u8g2.setCursor(4, y); u8g2.print("ESP32-AI-Setup"); y += 14;
+    u8g2.setCursor(4, y); u8g2.print("AP: ESP32-AI-Setup"); y += 14;
     u8g2.setCursor(4, y); u8g2.print("Пароль: 12345678"); y += 14;
-    u8g2.setCursor(4, y); u8g2.print("Адрес: 192.168.4.1"); y += 20;
-    u8g2.setCursor(4, y);
-    u8g2.print("SSID: " + (wifiSSID.length() > 0 ? wifiSSID : "(не задан)"));
-    y += 14;
-    String modelShort = apiModel.length() > 25 ? apiModel.substring(0, 25) + "..." : apiModel;
-    u8g2.setCursor(4, y); u8g2.print("Модель: " + modelShort);
+    u8g2.setCursor(4, y); u8g2.print("Адрес: 192.168.4.1"); y += 14;
+    u8g2.setCursor(4, y); u8g2.print("SSID: " + (wifiSSID.length() > 0 ? wifiSSID : "(нет)"));
 }
 
 // ============================================================
@@ -1310,57 +1502,43 @@ void drawWiFiSetup() {
 void drawLockStyle() {
     canvas.fillScreen(COL_BLACK);
     drawStatusBar();
-
     u8g2.setFont(u8g2_font_6x13_t_cyrillic);
     u8g2.setForegroundColor(colNeural);
     u8g2.setCursor(4, STATUS_BAR_H + 16);
     u8g2.print("Стиль блокировки");
-
-    int y = STATUS_BAR_H + 36;
     u8g2.setFont(u8g2_font_6x12_t_cyrillic);
     u8g2.setForegroundColor(colText);
-
-    if (!hasLockScreen && !hasWallpaper) {
-        drawNotification("Загрузите через 192.168.4.1");
-        return;
-    }
-
+    int y = STATUS_BAR_H + 36;
     u8g2.setCursor(4, y);
-    u8g2.print(hasLockScreen ? "Заставка: загружена" : "Заставка: нет"); y += 14;
+    u8g2.print(hasLockScreen ? "Заставка: есть" : "Заставка: нет"); y += 14;
     u8g2.setCursor(4, y);
-    u8g2.print(hasWallpaper ? "Обои: загружены" : "Обои: нет"); y += 20;
-    u8g2.setCursor(4, y);
-    u8g2.print("СРЕДНЯЯ: предпросмотр");
+    u8g2.print(hasWallpaper ? "Обои: есть" : "Обои: нет");
 }
 
 // ============================================================
-// RGB MENU (with scroll)
+// RGB MENU (with Полиция Импульс)
 // ============================================================
 const char* rgbMainItems[] = {
     "Выкл", "Белый фонарик", "Красный", "Зелёный", "Синий",
     "Жёлтый", "Фиолетовый", "Бирюзовый", "Плавная радуга", "Дыхание", "Стробоскопы >"
 };
 const char* rgbStrobeItems[] = {
-    "Полиция Классика", "ДПС Двойной", "Скорая помощь", "Спецсигнал ФСО",
-    "Белый Клубный", "Огненный Импульс", "Неоновый Киберпанк",
-    "Янтарный Маяк", "Матрица", "Радужный Строб"
+    "Полиция Импульс", "Полиция Классика", "ДПС Двойной", "Скорая помощь",
+    "Спецсигнал ФСО", "Белый Клубный", "Огненный Импульс",
+    "Неоновый Киберпанк", "Янтарный Маяк", "Матрица", "Радужный Строб"
 };
 
 void drawRGBMenu() {
     canvas.fillScreen(COL_BLACK);
     drawStatusBar();
-
     u8g2.setFont(u8g2_font_6x13_t_cyrillic);
     u8g2.setForegroundColor(colNeural);
     u8g2.setCursor(4, STATUS_BAR_H + 16);
     u8g2.print("RGB подсветка");
 
     int startY = STATUS_BAR_H + 26;
-    int itemH = 20;
-    int gap = 3;
-    int tabOffset = 18;
-    int visibleCount = 8;
-    int totalItems = strobeExpanded ? 21 : 11;
+    int itemH = 20, gap = 3, visibleCount = 8;
+    int totalItems = strobeExpanded ? 22 : 11;
 
     if (rgbIndex < rgbScrollOffset) rgbScrollOffset = rgbIndex;
     if (rgbIndex >= rgbScrollOffset + visibleCount) rgbScrollOffset = rgbIndex - visibleCount + 1;
@@ -1370,7 +1548,6 @@ void drawRGBMenu() {
     for (int i = 0; i < visibleCount; i++) {
         int idx = rgbScrollOffset + i;
         if (idx >= totalItems) break;
-
         int y = startY + i * (itemH + gap);
         uint16_t col = (idx == rgbIndex) ? colHighlight : COL_DARK_GRAY;
 
@@ -1382,25 +1559,12 @@ void drawRGBMenu() {
             u8g2.print(rgbMainItems[idx]);
         } else {
             int subIdx = idx - 11;
-            canvas.fillRoundRect(6 + tabOffset, y, SCREEN_W - 12 - tabOffset, itemH, 4, col);
+            canvas.fillRoundRect(6 + TAB_INDENT, y, SCREEN_W - 12 - TAB_INDENT, itemH, 4, col);
             u8g2.setFont(u8g2_font_5x8_t_cyrillic);
             u8g2.setForegroundColor(colText);
-            u8g2.setCursor(12 + tabOffset, y + 14);
+            u8g2.setCursor(12 + TAB_INDENT, y + 14);
             u8g2.print(rgbStrobeItems[subIdx]);
         }
-    }
-
-    if (rgbScrollOffset > 0) {
-        u8g2.setFont(u8g2_font_5x8_t_cyrillic);
-        u8g2.setForegroundColor(COL_LIGHT_GRAY);
-        u8g2.setCursor(SCREEN_W - 20, startY - 10);
-        u8g2.print("^");
-    }
-    if (rgbScrollOffset + visibleCount < totalItems) {
-        u8g2.setFont(u8g2_font_5x8_t_cyrillic);
-        u8g2.setForegroundColor(COL_LIGHT_GRAY);
-        u8g2.setCursor(SCREEN_W - 20, startY + visibleCount * (itemH + gap));
-        u8g2.print("v");
     }
 }
 
@@ -1413,17 +1577,15 @@ void handleRGBSelect() {
             if (rgbIndex == 10) { strobeExpanded = false; drawRGBMenu(); pushCanvas(); return; }
             currentRGB = (RGBMode)rgbIndex;
         } else {
-            currentRGB = (RGBMode)rgbIndex;
+            currentRGB = (RGBMode)(RGB_STROBE_IMPULSE + (rgbIndex - 11));
         }
     }
-    showNotification("RGB режим");
 }
 
 void updateRGB() {
     unsigned long now = millis();
     if (now - lastRGBUpdate < 30) return;
     lastRGBUpdate = now;
-
     uint8_t r = 0, g = 0, b = 0;
 
     switch (currentRGB) {
@@ -1453,32 +1615,46 @@ void updateRGB() {
             uint8_t bright = (sin(now / 500.0) + 1) * 64;
             r = g = b = bright; break;
         }
+        case RGB_STROBE_IMPULSE: {
+            uint16_t phase = now % 1000;
+            if (phase < 500) {
+                if ((phase % 125) < 60) r = 255;
+            } else {
+                uint16_t p2 = phase - 500;
+                if ((p2 % 125) < 60) b = 255;
+            }
+            break;
+        }
         case RGB_STROBE_POLICE: {
             uint8_t phase = (now / 125) % 8;
-            if (phase < 4) r = 255; else b = 255; break;
+            if (phase < 4) r = 255; else b = 255;
+            break;
         }
         case RGB_STROBE_DPS: {
             uint8_t phase = (now / 100) % 6;
-            if (phase < 2) r = 255; else if (phase >= 4) b = 255; break;
+            if (phase < 2) r = 255; else if (phase >= 4) b = 255;
+            break;
         }
         case RGB_STROBE_AMBULANCE: {
             uint8_t phase = (now / 80) % 6;
-            if (phase < 3) { b = 255; if (phase % 2) g = 128; } break;
+            if (phase < 3) { b = 255; if (phase % 2) g = 128; }
+            break;
         }
         case RGB_STROBE_FSO: {
             uint8_t speed = 50 + (now / 2000) % 50;
             uint8_t phase = (now / speed) % 4;
-            if (phase < 2) r = 255; else b = 255; break;
+            if (phase < 2) r = 255; else b = 255;
+            break;
         }
         case RGB_STROBE_CLUB: if ((now / 25) % 2) r = g = b = 255; break;
         case RGB_STROBE_FIRE: if ((now / 60) % 3 == 0) { r = 255; g = 80; } break;
         case RGB_STROBE_CYBER: {
-            uint8_t phase = (now / 50) % 2;
-            if (phase) { r = 128; b = 128; } else { g = 128; b = 128; } break;
+            if ((now / 50) % 2) { r = 128; b = 128; } else { g = 128; b = 128; }
+            break;
         }
         case RGB_STROBE_BEACON: {
-            uint8_t phase = (now / 80) % 4;
-            if (phase < 2) { r = 255; g = 200; } break;
+            if ((now / 80) % 4 < 2) { r = 255; g = 200; }
+            break;
         }
         case RGB_STROBE_MATRIX: if ((now / 40) % 3 == 0) g = 255; break;
         case RGB_STROBE_RAINBOW: {
@@ -1508,69 +1684,46 @@ void updateRGB() {
 void drawDiagnostics() {
     canvas.fillScreen(COL_BLACK);
     drawStatusBar();
-
     u8g2.setFont(u8g2_font_6x13_t_cyrillic);
     u8g2.setForegroundColor(colNeural);
     u8g2.setCursor(4, STATUS_BAR_H + 16);
     u8g2.print("Диагностика");
-
     u8g2.setFont(u8g2_font_6x12_t_cyrillic);
     u8g2.setForegroundColor(colText);
     int y = STATUS_BAR_H + 36;
-
-    size_t total = LittleFS.totalBytes();
-    size_t used = LittleFS.usedBytes();
     u8g2.setCursor(4, y);
-    u8g2.printf("LittleFS: %.1f/%.1f MB", used / 1048576.0, total / 1048576.0);
+    u8g2.printf("LittleFS: %.1f/%.1f MB", LittleFS.usedBytes() / 1048576.0, LittleFS.totalBytes() / 1048576.0);
     y += 14;
-
     sensor_t *s = esp_camera_sensor_get();
     u8g2.setCursor(4, y);
-    u8g2.print("Camera: ");
-    u8g2.print(s ? "OK" : "N/A"); y += 14;
-
-    uint32_t freePSRAM = ESP.getFreePsram();
+    u8g2.print("Camera: "); u8g2.print(s ? "OK" : "N/A"); y += 14;
     u8g2.setCursor(4, y);
-    u8g2.printf("PSRAM free: %d KB", freePSRAM / 1024); y += 14;
-
+    u8g2.printf("PSRAM: %d KB", ESP.getFreePsram() / 1024); y += 14;
     u8g2.setCursor(4, y);
-    u8g2.printf("Heap: %d KB", ESP.getFreeHeap() / 1024); y += 14;
-
-    u8g2.setCursor(4, y);
-    u8g2.printf("Wi-Fi RSSI: %d dBm", WiFi.RSSI()); y += 20;
-
-    u8g2.setCursor(4, y);
-    u8g2.print("Buttons:"); y += 14;
-    u8g2.setCursor(4, y);
-    u8g2.printf("UP=%s MID=%s DN=%s",
-        digitalRead(BTN_UP) == LOW ? "X" : ".",
-        digitalRead(BTN_MID) == LOW ? "X" : ".",
-        digitalRead(BTN_DOWN) == LOW ? "X" : ".");
+    u8g2.printf("Wi-Fi: %d dBm", WiFi.RSSI());
 }
 
 // ============================================================
-// GAMES
+// GAMES (4 games)
 // ============================================================
-const char* gameItems[] = {"Змейка", "Flappy Bird", "Пинг-Понг"};
+const char* gameItems[] = {"Змейка", "Flappy Bird", "Пинг-Понг", "Bottle Flip"};
 
 void drawGamesMenu() {
     canvas.fillScreen(COL_BLACK);
     drawStatusBar();
-
     u8g2.setFont(u8g2_font_6x13_t_cyrillic);
     u8g2.setForegroundColor(colNeural);
     u8g2.setCursor(4, STATUS_BAR_H + 16);
     u8g2.print("Игры");
-
     int startY = STATUS_BAR_H + 30;
-    int itemH = 36;
-    for (int i = 0; i < 3; i++) {
-        int y = startY + i * (itemH + 8);
+    int itemH = 32;
+    for (int i = 0; i < 4; i++) {
+        int y = startY + i * (itemH + 6);
         uint16_t col = (i == gameIndex) ? colHighlight : COL_DARK_GRAY;
         canvas.fillRoundRect(10, y, SCREEN_W - 20, itemH, 6, col);
         u8g2.setFont(u8g2_font_6x13_t_cyrillic);
         u8g2.setForegroundColor(colText);
-        u8g2.setCursor(20, y + 24);
+        u8g2.setCursor(20, y + 22);
         u8g2.print(gameItems[i]);
     }
 }
@@ -1580,40 +1733,29 @@ void handleGameSelect() {
         case 0: handleStateTransition(STATE_SNAKE); break;
         case 1: handleStateTransition(STATE_FLAPPY); break;
         case 2: handleStateTransition(STATE_PONG); break;
+        case 3: handleStateTransition(STATE_BOTTLE); break;
     }
 }
 
+// Snake
 void initSnake() {
     snakeLen = 3; snakeDir = 0; snakeScore = 0; snakeGameOver = false;
     for (int i = 0; i < 3; i++) { snakeX[i] = 5 - i; snakeY[i] = 7; }
     placeFood();
 }
-
-void placeFood() {
-    foodX = random(0, SNAKE_GRID_W);
-    foodY = random(1, SNAKE_GRID_H);
-}
-
+void placeFood() { foodX = random(0, SNAKE_GRID_W); foodY = random(1, SNAKE_GRID_H); }
 void updateSnake() {
     int newX = snakeX[0], newY = snakeY[0];
-    switch (snakeDir) {
-        case 0: newX++; break;
-        case 1: newY++; break;
-        case 2: newX--; break;
-        case 3: newY--; break;
-    }
+    switch (snakeDir) { case 0: newX++; break; case 1: newY++; break; case 2: newX--; break; case 3: newY--; break; }
     if (newX < 0 || newX >= SNAKE_GRID_W || newY < 1 || newY >= SNAKE_GRID_H) { snakeGameOver = true; return; }
     for (int i = 0; i < snakeLen; i++) if (snakeX[i] == newX && snakeY[i] == newY) { snakeGameOver = true; return; }
     for (int i = snakeLen - 1; i > 0; i--) { snakeX[i] = snakeX[i-1]; snakeY[i] = snakeY[i-1]; }
     snakeX[0] = newX; snakeY[0] = newY;
     if (newX == foodX && newY == foodY) { snakeLen++; snakeScore += 10; placeFood(); }
-    drawSnake();
-    pushCanvas();
+    drawSnake(); pushCanvas();
 }
-
 void drawSnake() {
-    canvas.fillScreen(COL_BLACK);
-    drawStatusBar();
+    canvas.fillScreen(COL_BLACK); drawStatusBar();
     canvas.fillCircle(foodX * SNAKE_CELL_SIZE + 8, foodY * SNAKE_CELL_SIZE + 8 + STATUS_BAR_H, 5, COL_RED);
     for (int i = 0; i < snakeLen; i++) {
         uint16_t col = (i == 0) ? COL_GREEN : COL_TEAL;
@@ -1631,39 +1773,30 @@ void drawSnake() {
     }
 }
 
+// Flappy Bird
 void initFlappy() {
-    birdY = 120.0f; birdVel = 0.0f;
-    pipeX[0] = 320; pipeX[1] = 480;
-    pipeGap[0] = random(60, 140);
-    pipeGap[1] = random(60, 140);
+    birdY = 120; birdVel = 0; pipeX[0] = 320; pipeX[1] = 480;
+    pipeGap[0] = random(60, 140); pipeGap[1] = random(60, 140);
     flappyScore = 0; flappyGameOver = false;
 }
-
 void updateFlappy() {
     birdVel += 0.3f; birdY += birdVel;
     for (int i = 0; i < 2; i++) {
         pipeX[i] -= 3;
-        if (pipeX[i] < -40) {
-            pipeX[i] = 320; pipeGap[i] = random(60, 140); flappyScore++;
-        }
+        if (pipeX[i] < -40) { pipeX[i] = 320; pipeGap[i] = random(60, 140); flappyScore++; }
         if (birdY > SCREEN_H - 10 || birdY < STATUS_BAR_H + 10) flappyGameOver = true;
-        int bx = 60;
-        if (bx > pipeX[i] - 10 && bx < pipeX[i] + 30)
+        if (60 > pipeX[i] - 10 && 60 < pipeX[i] + 30)
             if (birdY < pipeGap[i] || birdY > pipeGap[i] + 60) flappyGameOver = true;
     }
-    drawFlappy();
-    pushCanvas();
+    drawFlappy(); pushCanvas();
 }
-
 void drawFlappy() {
-    canvas.fillScreen(COL_BLACK);
-    drawStatusBar();
+    canvas.fillScreen(COL_BLACK); drawStatusBar();
     canvas.fillCircle(60, (int)birdY, 8, COL_YELLOW);
     for (int i = 0; i < 2; i++) {
         canvas.fillRect(pipeX[i], STATUS_BAR_H, 30, pipeGap[i] - STATUS_BAR_H, COL_GREEN);
         canvas.fillRect(pipeX[i], pipeGap[i] + 60, 30, SCREEN_H - pipeGap[i] - 60, COL_GREEN);
     }
-    canvas.fillRect(0, SCREEN_H - 5, SCREEN_W, 5, COL_GREEN);
     u8g2.setFont(u8g2_font_6x12_t_cyrillic);
     u8g2.setForegroundColor(COL_WHITE);
     u8g2.setCursor(SCREEN_W - 40, STATUS_BAR_H + 12);
@@ -1676,44 +1809,171 @@ void drawFlappy() {
     }
 }
 
+// Pong
 void initPong() {
-    paddleY = 100; aiPaddleY = 100;
-    ballX = 160; ballY = 120;
-    ballVX = 2.5f; ballVY = 1.5f;
-    playerScore = 0; aiScore = 0; pongGameOver = false;
+    paddleY = 100; aiPaddleY = 100; ballX = 160; ballY = 120;
+    ballVX = 2.5f; ballVY = 1.5f; playerScore = 0; aiScore = 0; pongGameOver = false;
 }
-
 void updatePong() {
     ballX += ballVX; ballY += ballVY;
     if (ballY <= STATUS_BAR_H + 5 || ballY >= SCREEN_H - 5) ballVY = -ballVY;
-    if (aiPaddleY + 20 < ballY) aiPaddleY += 2;
-    else if (aiPaddleY + 20 > ballY) aiPaddleY -= 2;
+    if (aiPaddleY + 20 < ballY) aiPaddleY += 2; else if (aiPaddleY + 20 > ballY) aiPaddleY -= 2;
     if (ballX <= 20 && ballY >= paddleY && ballY <= paddleY + 40) ballVX = -ballVX;
     if (ballX >= SCREEN_W - 20 && ballY >= aiPaddleY && ballY <= aiPaddleY + 40) ballVX = -ballVX;
     if (ballX < 0) { aiScore++; ballX = 160; ballY = 120; ballVX = 2.5f; }
     if (ballX > SCREEN_W) { playerScore++; ballX = 160; ballY = 120; ballVX = -2.5f; }
     if (playerScore >= 5 || aiScore >= 5) pongGameOver = true;
-    drawPong();
-    pushCanvas();
+    drawPong(); pushCanvas();
 }
-
 void drawPong() {
-    canvas.fillScreen(COL_BLACK);
-    drawStatusBar();
-    for (int i = STATUS_BAR_H; i < SCREEN_H; i += 10)
-        canvas.fillRect(SCREEN_W / 2 - 1, i, 2, 5, COL_WHITE);
+    canvas.fillScreen(COL_BLACK); drawStatusBar();
+    for (int i = STATUS_BAR_H; i < SCREEN_H; i += 10) canvas.fillRect(SCREEN_W/2 - 1, i, 2, 5, COL_WHITE);
     canvas.fillRect(10, paddleY, 6, 40, COL_CYAN);
     canvas.fillRect(SCREEN_W - 16, aiPaddleY, 6, 40, COL_RED);
     canvas.fillCircle((int)ballX, (int)ballY, 4, COL_WHITE);
     u8g2.setFont(u8g2_font_8x13_t_cyrillic);
     u8g2.setForegroundColor(COL_WHITE);
-    u8g2.setCursor(SCREEN_W / 2 - 30, STATUS_BAR_H + 16);
-    u8g2.printf("%d : %d", playerScore, aiScore);
+    u8g2.setCursor(SCREEN_W/2 - 30, STATUS_BAR_H + 16);
+    u8g2.printf("%d:%d", playerScore, aiScore);
     if (pongGameOver) {
-        u8g2.setFont(u8g2_font_8x13_t_cyrillic);
         u8g2.setForegroundColor(playerScore >= 5 ? COL_GREEN : COL_RED);
         u8g2.setCursor(110, 130);
         u8g2.print(playerScore >= 5 ? "ПОБЕДА!" : "ПРОИГРЫШ");
+    }
+}
+
+// ============================================================
+// BOTTLE FLIP
+// ============================================================
+void initBottle() {
+    bottleScore = 0;
+    bottleGameOver = false;
+    bottleFlying = false;
+    currentPlatform = 0;
+    cameraOffsetX = 0;
+    throwPower = 10;
+
+    platX[0] = 40;
+    platY[0] = SCREEN_H - 60;
+    platW[0] = 50;
+
+    for (int i = 1; i < NUM_PLATFORMS; i++) {
+        platX[i] = platX[i-1] + random(60, 130);
+        platY[i] = platY[i-1] + random(-40, 20);
+        if (platY[i] < 80) platY[i] = 80;
+        if (platY[i] > SCREEN_H - 40) platY[i] = SCREEN_H - 40;
+        platW[i] = random(35, 65);
+    }
+
+    bottleX = platX[0] + platW[0] / 2.0f;
+    bottleY = platY[0];
+    bottleAngle = 0;
+    bottleAngVel = 0;
+}
+
+void launchBottle() {
+    bottleFlying = true;
+    bottleVX = throwPower * 0.7f;
+    bottleVY = -throwPower * 0.9f;
+    bottleAngVel = throwPower * 0.25f;
+}
+
+void updateBottle() {
+    if (!bottleFlying) return;
+
+    bottleVY += 0.5f;
+    bottleX += bottleVX;
+    bottleY += bottleVY;
+    bottleAngle += bottleAngVel * 0.05f;
+
+    int nextPlat = currentPlatform + 1;
+    if (nextPlat < NUM_PLATFORMS) {
+        float platLeft = platX[nextPlat] - cameraOffsetX;
+        float platRight = platLeft + platW[nextPlat];
+
+        if (bottleY >= platY[nextPlat] - 5 && bottleY <= platY[nextPlat] + 10 &&
+            bottleX > platLeft && bottleX < platRight && bottleVY > 0) {
+
+            float normAngle = fmod(bottleAngle, 2.0f * 3.14159f);
+            if (normAngle < 0) normAngle += 2.0f * 3.14159f;
+            bool upright = (normAngle < 0.6f || normAngle > 2.0f * 3.14159f - 0.6f);
+
+            if (upright) {
+                bottleScore++;
+                bottleFlying = false;
+                currentPlatform = nextPlat;
+                bottleX = platLeft + platW[nextPlat] / 2.0f;
+                bottleY = platY[nextPlat];
+                bottleAngle = 0;
+
+                cameraOffsetX += platX[nextPlat] - platX[currentPlatform - 1];
+                bottleX = platX[nextPlat] - cameraOffsetX + platW[nextPlat] / 2.0f;
+
+                if (nextPlat + 1 < NUM_PLATFORMS) {
+                    platX[nextPlat + 1] = platX[nextPlat] + random(60, 130);
+                    platY[nextPlat + 1] = platY[nextPlat] + random(-40, 20);
+                    platW[nextPlat + 1] = random(35, 65);
+                }
+            }
+        }
+    }
+
+    if (bottleY > SCREEN_H + 30) {
+        bottleGameOver = true;
+        bottleFlying = false;
+    }
+
+    drawBottle();
+    pushCanvas();
+}
+
+void drawBottleSprite(float x, float y, float angle) {
+    float cosA = cos(angle);
+    float sinA = sin(angle);
+    int hw = 4, hh = 12;
+
+    int x1 = x + (-hw * cosA - (-hh) * sinA);
+    int y1 = y + (-hw * sinA + (-hh) * cosA);
+    int x2 = x + (hw * cosA - (-hh) * sinA);
+    int y2 = y + (hw * sinA + (-hh) * cosA);
+    int x3 = x + (hw * cosA - hh * sinA);
+    int y3 = y + (hw * sinA + hh * cosA);
+    int x4 = x + (-hw * cosA - hh * sinA);
+    int y4 = y + (-hw * sinA + hh * cosA);
+
+    canvas.drawLine(x1, y1, x2, y2, COL_GREEN);
+    canvas.drawLine(x2, y2, x3, y3, COL_GREEN);
+    canvas.drawLine(x3, y3, x4, y4, COL_GREEN);
+    canvas.drawLine(x4, y4, x1, y1, COL_GREEN);
+    canvas.drawLine((x1+x2)/2, (y1+y2)/2, (x3+x4)/2, (y3+y4)/2, COL_GREEN);
+}
+
+void drawBottle() {
+    canvas.fillScreen(COL_BLACK);
+    drawStatusBar();
+
+    for (int i = 0; i < NUM_PLATFORMS; i++) {
+        int px = platX[i] - cameraOffsetX;
+        if (px > -60 && px < SCREEN_W + 60) {
+            canvas.fillRoundRect(px, platY[i], platW[i], 12, 3, COL_DARK_GRAY);
+            canvas.drawRoundRect(px, platY[i], platW[i], 12, 3, COL_WHITE);
+        }
+    }
+
+    drawBottleSprite(bottleX, bottleY - 12, bottleAngle);
+
+    u8g2.setFont(u8g2_font_6x12_t_cyrillic);
+    u8g2.setForegroundColor(COL_WHITE);
+    u8g2.setCursor(4, SCREEN_H - 5);
+    u8g2.printf("Сила: %d  Очки: %d", throwPower, bottleScore);
+
+    if (bottleGameOver) {
+        u8g2.setFont(u8g2_font_8x13_t_cyrillic);
+        u8g2.setForegroundColor(COL_RED);
+        u8g2.setCursor(100, 120);
+        u8g2.print("GAME OVER");
+        u8g2.setCursor(100, 140);
+        u8g2.print("MID: заново");
     }
 }
 
@@ -1763,20 +2023,19 @@ void loadPreferences() {
     apiUrl = prefs.getString("api_url", "https://openrouter.ai/api/v1/chat/completions");
 
     int hlIdx = prefs.getInt("hl_color", 0);
-    uint16_t highlightColors[] = {COL_CYAN, COL_ORANGE, COL_GREEN, COL_PURPLE, COL_RED, COL_WHITE};
-    colHighlight = highlightColors[hlIdx];
+    uint16_t hlColors[] = {COL_CYAN, COL_ORANGE, COL_GREEN, COL_PURPLE, COL_RED, COL_WHITE};
+    colHighlight = hlColors[hlIdx];
 
     int tIdx = prefs.getInt("txt_color", 0);
-    uint16_t textColors[] = {COL_WHITE, COL_LIGHT_GRAY, COL_MINT, COL_YELLOW, COL_CYAN};
-    colText = textColors[tIdx];
+    uint16_t txtColors[] = {COL_WHITE, COL_LIGHT_GRAY, COL_MINT, COL_YELLOW, COL_CYAN};
+    colText = txtColors[tIdx];
 
     int nIdx = prefs.getInt("neu_color", 0);
-    uint16_t neuralColors[] = {COL_ORANGE, COL_GOLD, COL_TEAL, COL_PINK, COL_GREEN};
-    colNeural = neuralColors[nIdx];
+    uint16_t neuColors[] = {COL_ORANGE, COL_GOLD, COL_TEAL, COL_PINK, COL_GREEN};
+    colNeural = neuColors[nIdx];
 
     fontSize = prefs.getInt("font_sz", 1);
     desktopLayout = (DesktopLayout)prefs.getInt("layout", 0);
-
     for (int i = 0; i < 4; i++) {
         String key = "sec_" + String(i);
         sectionOrder[i] = prefs.getInt(key.c_str(), i);
@@ -1792,27 +2051,4 @@ void savePreferences() {
     prefs.putString("api_model", apiModel);
     prefs.putString("api_url", apiUrl);
     prefs.end();
-}
-
-// ============================================================
-// NOTIFICATIONS (animated slide)
-// ============================================================
-void showNotification(String text) {
-    notificationText = text;
-    notifStartTime = millis();
-    notifActive = true;
-    notifSlideY = -30;
-}
-
-void drawNotification(String text) {
-    int w = text.length() * 7 + 20;
-    if (w > SCREEN_W - 20) w = SCREEN_W - 20;
-    int x = (SCREEN_W - w) / 2;
-    int y = STATUS_BAR_H + notifSlideY;
-    canvas.fillRoundRect(x, y, w, 24, 8, colHighlight);
-    u8g2.setFont(u8g2_font_6x12_t_cyrillic);
-    u8g2.setForegroundColor(COL_BLACK);
-    int16_t tw = text.length() * 6;
-    u8g2.setCursor(x + (w - tw) / 2, y + 16);
-    u8g2.print(text);
 }
