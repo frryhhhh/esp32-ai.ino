@@ -941,6 +941,13 @@ void initCamera() {
     }
 }
 
+void deinitCamera() {
+    if (cameraInitialized) {
+        esp_camera_deinit();
+        cameraInitialized = false;
+    }
+}
+
 void drawCamera() {
     canvas.fillScreen(COL_BLACK);
     if (!cameraInitialized) {
