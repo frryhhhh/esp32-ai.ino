@@ -11,6 +11,7 @@
 
 #include <Arduino.h>
 #include <SPI.h>
+#include <Wire.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_ST7789.h>
 #include <U8g2_for_Adafruit_GFX.h>
@@ -427,7 +428,7 @@ void setup() {
     if (wifiSSID.length() == 0) {
         setupWiFiAP();
     }
-
+    
     // 12) Initial screen
     currentState = STATE_LOCK_SCREEN;
     drawLockScreen();
@@ -1144,27 +1145,48 @@ void drawDesktop() {
 // CAMERA (basic draw, full init in Part 3)
 // ============================================================
 
+String camErrStr = "";
+
 void drawCamera() {
     canvas.fillScreen(COL_BLACK);
     if (!cameraInitialized) {
         u8g2.setFont(u8g2_font_6x13_t_cyrillic);
+        u8g2.setForegroundColor(COL_RED);
+        u8g2.setCursor(30, 110);
+        u8g2.print("Ошибка камеры:");
         u8g2.setForegroundColor(COL_WHITE);
-        u8g2.setCursor(80, 120);
-        u8g2.print("Ошибка камеры");
+        u8g2.setCursor(30, 130);
+        u8g2.print(camErrStr);
     }
 }
 // ============================================================
 // CAMERA (OV3660 dual pinout)
 // ============================================================
-String camErrStr = "";
 
 void initCamera() {
     if (cameraInitialized) return;
 
-    // Включаем внутреннюю подтяжку шины I2C камеры (критично для OV3660 на клонах S3-CAM)
+    Wire.begin(CAM1_SIOD, CAM1_SIOC);
+    Serial.println("[LOG] Scanning Camera I2C (SDA=4, SCL=5)...");
+    byte foundAddr = 0;
+    for (byte addr = 1; addr < 127; addr++) {
+        Wire.beginTransmission(addr);
+        if (Wire.endTransmission() == 0) {
+            Serial.printf("[LOG] I2C device found at 0x%02X\n", addr);
+            foundAddr = addr;
+        }
+    }
+    Wire.end();
+    if (foundAddr == 0) {
+        camErrStr = "I2C: нет ответа (шлейф)";
+        Serial.println("[LOG] ERROR: No I2C device on pins 4/5!");
+        return;
+    }
+
     pinMode(CAM1_SIOD, INPUT_PULLUP);
     pinMode(CAM1_SIOC, INPUT_PULLUP);
     delay(50);
+
 
     camera_config_t config;
     config.ledc_channel = LEDC_CHANNEL_0;
@@ -1312,8 +1334,13 @@ void sendRequestToAPI(String jsonPayload) {
     https.setTimeout(30000);
 
     int httpCode = https.POST(jsonPayload);
+    Serial.printf("[LOG] HTTP POST -> %s | Code: %d\n", apiUrl.c_str(), httpCode);
+    if (httpCode != 200) {
+        Serial.println("[LOG] HTTP Error Body: " + https.getString());
+    }
 
     if (httpCode == HTTP_CODE_OK || httpCode == 200) {
+
         String resp = https.getString();
         DynamicJsonDocument doc(8192);
         DeserializationError error = deserializeJson(doc, resp);
@@ -1697,9 +1724,10 @@ void connectToSavedWiFi() {
 }
 
 void setupWiFiAP() {
-    WiFi.mode(WIFI_AP_STA);
-    WiFi.softAP("ESP32-AI-Setup", "12345678");
-
+    if (!wifiConnected) {
+        WiFi.mode(WIFI_AP_STA);
+        WiFi.softAP("ESP32-AI-Setup", "12345678");
+    }
     server.on("/", HTTP_GET, []() {
         String html = "<!DOCTYPE html><html><head><meta charset='UTF-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>ESP32-AI Setup</title>";
         html += "<style>body{font-family:sans-serif;background:#1a1a2e;color:#eee;padding:20px;}input,button{padding:10px;margin:5px 0;width:100%;border-radius:6px;border:none;box-sizing:border-box;}button{background:#04FF;color:#000;font-weight:bold;}</style></head><body>";
@@ -1774,12 +1802,18 @@ void drawWiFiSetup() {
     u8g2.print("Wi-Fi и API");
     u8g2.setFont(u8g2_font_6x12_t_cyrillic);
     u8g2.setForegroundColor(colText);
-    int y = STATUS_BAR_H + 34;
-    u8g2.setCursor(4, y); u8g2.print("AP: ESP32-AI-Setup"); y += 14;
-    u8g2.setCursor(4, y); u8g2.print("Пароль: 12345678"); y += 14;
-    u8g2.setCursor(4, y); u8g2.print("Адрес: 192.168.4.1"); y += 14;
-    u8g2.setCursor(4, y); u8g2.print("SSID: " + (wifiSSID.length() > 0 ? wifiSSID : "(нет)"));
-}
+       int y = STATUS_BAR_H + 34;
+    if (wifiConnected) {
+        u8g2.setCursor(4, y); u8g2.print("Сеть: " + wifiSSID); y += 16;
+        u8g2.setForegroundColor(COL_GREEN);
+        u8g2.setCursor(4, y); u8g2.print("Сайт: http://" + WiFi.localIP().toString()); y += 16;
+        u8g2.setForegroundColor(colText);
+    } else {
+        u8g2.setCursor(4, y); u8g2.print("AP: ESP32-AI-Setup"); y += 14;
+        u8g2.setCursor(4, y); u8g2.print("Пароль: 12345678"); y += 14;
+        u8g2.setCursor(4, y); u8g2.print("Сайт: http://192.168.4.1"); y += 14;
+    }
+
 
 void drawLockStyle() {
     canvas.fillScreen(COL_BLACK);
