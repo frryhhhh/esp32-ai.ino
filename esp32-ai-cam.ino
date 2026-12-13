@@ -1156,9 +1156,15 @@ void drawCamera() {
 // ============================================================
 // CAMERA (OV3660 dual pinout)
 // ============================================================
+String camErrStr = "";
 
 void initCamera() {
     if (cameraInitialized) return;
+
+    // Включаем внутреннюю подтяжку шины I2C камеры (критично для OV3660 на клонах S3-CAM)
+    pinMode(CAM1_SIOD, INPUT_PULLUP);
+    pinMode(CAM1_SIOC, INPUT_PULLUP);
+    delay(50);
 
     camera_config_t config;
     config.ledc_channel = LEDC_CHANNEL_0;
@@ -1171,49 +1177,28 @@ void initCamera() {
     config.pin_vsync = CAM1_VSYNC; config.pin_href = CAM1_HREF;
     config.pin_sscb_sda = CAM1_SIOD; config.pin_sscb_scl = CAM1_SIOC;
     config.pin_pwdn = CAM1_PWDN; config.pin_reset = CAM1_RESET;
-    config.xclk_freq_hz = 10000000;
+    config.xclk_freq_hz = 20000000;
     config.pixel_format = PIXFORMAT_JPEG;
     config.frame_size = FRAMESIZE_QVGA;
     config.jpeg_quality = 12;
-    config.fb_count = 2;
+    config.fb_count = 1;
     config.fb_location = CAMERA_FB_IN_PSRAM;
-    config.grab_mode = CAMERA_GRAB_LATEST;
+    config.grab_mode = CAMERA_GRAB_WHEN_EMPTY;
 
     esp_err_t err = esp_camera_init(&config);
     if (err == ESP_OK) {
         cameraInitialized = true;
+        sensor_t * s = esp_camera_sensor_get();
+        if (s && s->id.PID == OV3660_PID) {
+            s->set_vflip(s, 1);
+            s->set_brightness(s, 1);
+            s->set_saturation(s, -2);
+        }
         return;
     }
 
-    Serial.printf("First pinout failed: %s\n", esp_err_to_name(err));
-
-    if (err == ESP_ERR_NOT_SUPPORTED) {
-        // Alternate pinout
-        config.pin_d0 = CAM2_D0; config.pin_d1 = CAM2_D1;
-        config.pin_d2 = CAM2_D2; config.pin_d3 = CAM2_D3;
-        config.pin_d4 = CAM2_D4; config.pin_d5 = CAM2_D5;
-        config.pin_d6 = CAM2_D6; config.pin_d7 = CAM2_D7;
-        config.pin_xclk = CAM2_XCLK; config.pin_pclk = CAM2_PCLK;
-        config.pin_vsync = CAM2_VSYNC; config.pin_href = CAM2_HREF;
-        config.pin_sscb_sda = CAM2_SIOD; config.pin_sscb_scl = CAM2_SIOC;
-        config.pin_pwdn = CAM2_PWDN; config.pin_reset = CAM2_RESET;
-        config.xclk_freq_hz = 10000000;
-        config.pixel_format = PIXFORMAT_JPEG;
-        config.frame_size = FRAMESIZE_QVGA;
-        config.jpeg_quality = 12;
-        config.fb_count = 2;
-        config.grab_mode = CAMERA_GRAB_LATEST;
-
-        err = esp_camera_init(&config);
-        if (err == ESP_OK) {
-            cameraInitialized = true;
-            Serial.println("Second pinout OK");
-            return;
-        }
-        Serial.printf("Second pinout failed: %s\n", esp_err_to_name(err));
-    }
-
-    Serial.printf("Camera init failed: %s\n", esp_err_to_name(err));
+    camErrStr = String(esp_err_to_name(err));
+    Serial.printf("Camera init failed: %s\n", camErrStr.c_str());
 }
 
 void deinitCamera() {
