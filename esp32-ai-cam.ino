@@ -1813,7 +1813,7 @@ void drawWiFiSetup() {
         u8g2.setCursor(4, y); u8g2.print("Пароль: 12345678"); y += 14;
         u8g2.setCursor(4, y); u8g2.print("Сайт: http://192.168.4.1"); y += 14;
     }
-
+}
 
 void drawLockStyle() {
     canvas.fillScreen(COL_BLACK);
